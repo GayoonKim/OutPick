@@ -8,4 +8,6 @@
 
 Kakao 키는 LocalSecrets/Kakao/{Development,Production}.xcconfig에 OUTPICK_KAKAO_NATIVE_APP_KEY로 설정합니다. 실제 키는 저장소에서 제외합니다. 앱과 빌드 스크립트는 환경별 SHA-256 지문 및 callback 일치를 검사합니다. 단위 테스트는 가상 키, 번들 검사는 실제 로컬 Development 설정을 사용합니다.
 
-코드 진입점은 [docs/ai/ENTRYPOINTS.md](docs/ai/ENTRYPOINTS.md), 구조는 [CODE_ARCHITECTURE.md](docs/ai/CODE_ARCHITECTURE.md), 검증은 [verification/README.md](verification/README.md)를 참고합니다.
+변경 작업에는 [프로젝트 지침](AGENTS.md)과 [검증 안내](verification/README.md)를 사용합니다.
+
+현재 저장소 경계가 정해진 배경은 [iOS 저장소 분리](https://github.com/GayoonKim/OutPick/pull/39)와 [관리 기능 이관](https://github.com/GayoonKim/OutPick/pull/40)에서 확인할 수 있습니다.
