@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import FirebaseAuth
 import FirebaseFirestore
 
 final class UserProfileRepository: UserProfileRepositoryProtocol {
@@ -189,6 +190,16 @@ final class UserProfileRepository: UserProfileRepositoryProtocol {
             "appState": state.appState.rawValue,
             "updatedAt": FieldValue.serverTimestamp()
         ]
+
+        if let user = Auth.auth().currentUser, user.uid == userDocumentID {
+            let token = try await user.getIDTokenResult()
+            guard Auth.auth().currentUser === user else { return }
+            if let operationID = token.claims["outpickDeviceSession"] as? String {
+                payload["outpickDeviceSession"] = operationID
+            } else {
+                payload["outpickDeviceSession"] = FieldValue.delete()
+            }
+        }
 
         if let token = state.fcmToken, !token.isEmpty {
             payload["fcmToken"] = token

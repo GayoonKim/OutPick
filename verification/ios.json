@@ -28,6 +28,7 @@
         "-only-testing:OutPickTests/AppRuntimeConfigurationTests",
         "-only-testing:OutPickTests/KeyboardDismissSupportTests",
         "-only-testing:OutPickTests/DeviceSessionClientTests",
+        "-only-testing:OutPickTests/RealtimeSocketListenerBinderTests",
         "-parallel-testing-enabled",
         "NO",
         "-derivedDataPath",
@@ -40,6 +41,7 @@
       "requiredTests": [
         "DeviceSessionClientTests/recoversCommitAfterLostResponse()",
         "DeviceSessionClientTests/staleSessionCannotCompleteLogin()",
+        "RealtimeSocketListenerBinderTests/firstBindRegistersExpectedEventSurfaceOnce()",
         "AppRuntimeConfigurationTests/developmentConfigurationAcceptsOnlyDevelopmentBoundaries()",
         "AppRuntimeConfigurationTests/productionConfigurationRequiresCanonicalSocket()",
         "AppRuntimeConfigurationTests/developmentRejectsProductionSocket()",

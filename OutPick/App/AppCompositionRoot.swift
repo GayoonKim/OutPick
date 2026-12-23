@@ -129,7 +129,10 @@ enum AppCompositionRoot {
         )
         let realtimeSocketService = RealtimeSocketService(
             gapRecoveryLoader: FirebaseChatRealtimeGapRecoveryLoader(db: db),
-            userBlockVisibilityStore: userBlockVisibilityStore
+            userBlockVisibilityStore: userBlockVisibilityStore,
+            onSessionReplaced: { uid, operationID in
+                await LoginManager.shared.handleSocketDeviceReplacement(uid: uid, operationID: operationID)
+            }
         )
         BannerManager.shared.configure(
             realtimeSocketService: realtimeSocketService,

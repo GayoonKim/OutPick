@@ -1,4 +1,6 @@
 import Foundation
+import FirebaseAuth
+import FirebaseFirestore
 
 enum DeviceSessionError: LocalizedError {
     case missingProviderProof
@@ -93,5 +95,25 @@ struct DeviceSessionClient {
     func isActive() async throws -> Bool {
         let response = try await transport.call("getDeviceSessionState", data: [:])
         return try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active"
+    }
+
+    @MainActor
+    static func observeReplacement(
+        for uid: String,
+        onReplacement: @escaping @MainActor () -> Void
+    ) async -> ListenerRegistration? {
+        guard let user = Auth.auth().currentUser, user.uid == uid,
+              let token = try? await user.getIDTokenResult(),
+              let operationID = token.claims["outpickDeviceSession"] as? String,
+              operationID.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
+              Auth.auth().currentUser === user else { return nil }
+
+        return Firestore.firestore().collection("deviceSessionTransitions")
+            .document(operationID)
+            .addSnapshotListener(includeMetadataChanges: true) { snapshot, _ in
+                guard let snapshot, !snapshot.metadata.isFromCache,
+                      snapshot.get("state") as? String == "replaced" else { return }
+                Task { @MainActor in onReplacement() }
+            }
     }
 }

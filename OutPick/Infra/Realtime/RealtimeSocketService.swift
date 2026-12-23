@@ -675,6 +675,7 @@ actor RealtimeSocketService {
     private let userBlockVisibilityStore: any UserBlockVisibilityChecking
     private let orderingClock: RealtimeOrderingClock
     private let reconnectIdentityRefresher: @Sendable (SocketSessionIdentity) async throws -> SocketSessionIdentity
+    private let onSessionReplaced: @Sendable (String, String) async -> Void
     private struct RoomClosedObserver {
         let roomID: String
         let continuation: AsyncStream<RealtimeRoomClosureEvent>.Continuation
@@ -711,12 +712,14 @@ actor RealtimeSocketService {
         orderingClock: RealtimeOrderingClock = LiveRealtimeOrderingClock(),
         reconnectIdentityRefresher: @escaping @Sendable (SocketSessionIdentity) async throws -> SocketSessionIdentity = {
             try await SocketSessionIdentity.refreshingIDToken(for: $0)
-        }
+        },
+        onSessionReplaced: @escaping @Sendable (String, String) async -> Void = { _, _ in }
     ) {
         self.gapRecoveryLoader = gapRecoveryLoader
         self.userBlockVisibilityStore = userBlockVisibilityStore
         self.orderingClock = orderingClock
         self.reconnectIdentityRefresher = reconnectIdentityRefresher
+        self.onSessionReplaced = onSessionReplaced
         startPathMonitor()
     }
 
@@ -1616,6 +1619,12 @@ actor RealtimeSocketService {
                 serverConnectReady: { [weak self] data in
                     Task { await self?.handleServerConnectReady(data, generation: generation) }
                 },
+                sessionReplaced: { [weak self] data in
+                    guard let payload = data.first as? [String: Any],
+                          payload["reason"] as? String == "device_session_replaced",
+                          let operationID = payload["operationID"] as? String else { return }
+                    Task { await self?.handleSessionReplaced(operationID: operationID, generation: generation) }
+                },
                 chatMessage: { [weak messageIngressQueue] data in
                     messageIngressQueue?.enqueue(
                         data: data,
@@ -1692,11 +1701,26 @@ actor RealtimeSocketService {
 
     private func handleSocketError(_ data: [Any], generation: UInt64) {
         guard generation == socketGeneration else { return }
+        if (data.first as? [String: Any])?["message"] as? String == "device_session_replaced" {
+            closeReplacedSession(generation: generation)
+            return
+        }
         print("소켓 에러:", data)
         failConnectWaiters(with: SocketError.connectionFailed(data))
         reconnectState.invalidateConnectWatchdog()
         reconnectState.requestReconnect()
         scheduleManualRetryIfNeeded()
+    }
+
+    private func closeReplacedSession(generation: UInt64) {
+        guard generation == socketGeneration else { return }
+        disconnect()
+    }
+
+    private func handleSessionReplaced(operationID: String, generation: UInt64) async {
+        guard generation == socketGeneration, let uid = identity?.uid else { return }
+        closeReplacedSession(generation: generation)
+        await onSessionReplaced(uid, operationID)
     }
 
     private func handleSocketDisconnect(_ data: [Any], generation: UInt64) async {

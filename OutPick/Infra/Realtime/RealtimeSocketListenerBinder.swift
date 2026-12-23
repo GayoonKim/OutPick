@@ -75,6 +75,7 @@ struct RealtimeSocketListenerCallbacks {
     let error: ([Any]) -> Void
     let disconnected: ([Any]) -> Void
     let serverConnectReady: ([Any]) -> Void
+    let sessionReplaced: ([Any]) -> Void
     let chatMessage: ([Any]) -> Void
     let imagesReceived: ([Any]) -> Void
     let videoReceived: ([Any]) -> Void
@@ -89,6 +90,7 @@ struct RealtimeSocketListenerCallbacks {
         error: @escaping ([Any]) -> Void,
         disconnected: @escaping ([Any]) -> Void,
         serverConnectReady: @escaping ([Any]) -> Void,
+        sessionReplaced: @escaping ([Any]) -> Void = { _ in },
         chatMessage: @escaping ([Any]) -> Void,
         imagesReceived: @escaping ([Any]) -> Void,
         videoReceived: @escaping ([Any]) -> Void,
@@ -102,6 +104,7 @@ struct RealtimeSocketListenerCallbacks {
         self.error = error
         self.disconnected = disconnected
         self.serverConnectReady = serverConnectReady
+        self.sessionReplaced = sessionReplaced
         self.chatMessage = chatMessage
         self.imagesReceived = imagesReceived
         self.videoReceived = videoReceived
@@ -115,6 +118,7 @@ struct RealtimeSocketListenerCallbacks {
 
 final class RealtimeSocketListenerBinder {
     static let serverConnectReadyEvent = "server:connect:ready"
+    static let sessionReplacedEvent = "session:replaced"
     static let chatMessageEvent = "chat message"
     static let imagesReceivedEvent = "receiveImages"
     static let videoReceivedEvent = "receiveVideo"
@@ -138,6 +142,7 @@ final class RealtimeSocketListenerBinder {
         listener.on(clientEvent: .error, callback: callbacks.error)
         listener.on(clientEvent: .disconnect, callback: callbacks.disconnected)
         listener.on(Self.serverConnectReadyEvent, callback: callbacks.serverConnectReady)
+        listener.on(Self.sessionReplacedEvent, callback: callbacks.sessionReplaced)
         listener.on(Self.chatMessageEvent, callback: callbacks.chatMessage)
         listener.on(Self.imagesReceivedEvent, callback: callbacks.imagesReceived)
         listener.on(Self.videoReceivedEvent, callback: callbacks.videoReceived)

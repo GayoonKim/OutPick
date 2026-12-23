@@ -41,6 +41,9 @@ final class LoginManager {
     private(set) var authenticatedUser: AuthenticatedUser?
 
     var deviceIDListener: ListenerRegistration?
+    private var replacementListener: ListenerRegistration?
+    private var replacementWatchID: UUID?
+    private var sessionExitNotice: String?
 
     /// 강제 로그아웃이 필요할 때 AppCoordinator로 라우팅을 위임하기 위한 콜백
     /// - 참고: AppCoordinator에서 주입합니다.
@@ -84,6 +87,10 @@ final class LoginManager {
     }
 
     func setAuthenticatedUser(_ user: AuthenticatedUser) {
+        if authenticatedUser?.identityKey != user.identityKey {
+            stopDeviceSessionReplacementWatch()
+            sessionExitNotice = nil
+        }
         let normalizedIdentityKey = user.identityKey.trimmingCharacters(in: .whitespacesAndNewlines)
         self.authenticatedUser = user
         self.authUserKey = normalizedIdentityKey
@@ -128,6 +135,8 @@ final class LoginManager {
 
     @MainActor
     func clearSessionForAccountDeletion() async {
+        stopDeviceSessionReplacementWatch()
+        sessionExitNotice = nil
         deviceIDListener?.remove()
         deviceIDListener = nil
         hasSeenOwnDeviceID = false
@@ -335,6 +344,54 @@ final class LoginManager {
     // MARK: - 중복 로그인 로그아웃 처리
 
     @MainActor
+    func startDeviceSessionReplacementWatch() {
+        guard DeviceSessionClient.isEnabled, let uid = authenticatedUser?.identityKey,
+              replacementWatchID == nil else { return }
+        let watchID = UUID()
+        replacementWatchID = watchID
+        Task { @MainActor [weak self] in
+            let listener = await DeviceSessionClient.observeReplacement(for: uid) { [weak self] in
+                guard let self, self.replacementWatchID == watchID else { return }
+                self.handleConfirmedDeviceReplacement()
+            }
+            guard let self, self.replacementWatchID == watchID else {
+                listener?.remove()
+                return
+            }
+            self.replacementListener = listener
+            if listener == nil { self.replacementWatchID = nil }
+        }
+    }
+
+    @MainActor
+    func handleSocketDeviceReplacement(uid: String, operationID: String) async {
+        guard DeviceSessionClient.isEnabled, let user = Auth.auth().currentUser,
+              authenticatedUser?.identityKey == uid, user.uid == uid,
+              let token = try? await user.getIDTokenResult(),
+              (token.claims["outpickDeviceSession"] as? String) == operationID,
+              Auth.auth().currentUser === user else { return }
+        handleConfirmedDeviceReplacement()
+    }
+
+    @MainActor
+    private func handleConfirmedDeviceReplacement() {
+        guard authenticatedUser != nil else { return }
+        sessionExitNotice = "다른 기기에서 로그인해 이 기기에서 로그아웃됐어요."
+        clearSessionAndNotifyForceLogout(localKakaoLogout: true)
+    }
+
+    func takeSessionExitNotice() -> String? {
+        defer { sessionExitNotice = nil }
+        return sessionExitNotice
+    }
+
+    private func stopDeviceSessionReplacementWatch() {
+        replacementWatchID = nil
+        replacementListener?.remove()
+        replacementListener = nil
+    }
+
+    @MainActor
     private func handleKickedByAnotherDevice() {
         // Alert 표시 중이면 중복 표시/상태 꼬임 방지
         if isPresentingDuplicateAlert { return }
@@ -350,7 +407,8 @@ final class LoginManager {
         }
     }
 
-    private func clearSessionAndNotifyForceLogout() {
+    private func clearSessionAndNotifyForceLogout(localKakaoLogout: Bool = false) {
+        stopDeviceSessionReplacementWatch()
         let cacheAccount = profileCacheAccount(userDocumentID: self.userDocumentID)
 
         // 세션 정리
@@ -384,6 +442,12 @@ final class LoginManager {
         // Firebase/Google 로그아웃
         do { try Auth.auth().signOut() } catch { print("Firebase signOut error: \(error)") }
         GIDSignIn.sharedInstance.signOut()
+
+        if localKakaoLogout {
+            AUTH.tokenManager.deleteToken()
+            invokeForceLogoutOnce()
+            return
+        }
 
         // UX/루트 라우팅은 외부 SDK completion에 묶지 않고 즉시 보장
         DispatchQueue.main.async {

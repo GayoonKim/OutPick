@@ -34,6 +34,7 @@ final class AppCoordinator {
     private let userBlockSessionController: UserBlockSessionController
     private let userBlockRepository: any UserBlockRepositoryProtocol
     private var sessionResetTask: Task<Void, Never>?
+    private var authenticatedRouteID = UUID()
     private var hasCompletedInitialRolloutCheck = false
     
     private var profileCoordinator: ProfileCoordinator?
@@ -184,9 +185,15 @@ final class AppCoordinator {
     }
 
     private func routeAfterAuthenticated() async {
+        let routeID = UUID()
+        authenticatedRouteID = routeID
         print("[AppCoordinator] routeAfterAuthenticated identity=\(LoginManager.shared.canonicalUserID)")
         await sessionResetTask?.value
+        guard routeID == authenticatedRouteID else { return }
         sessionResetTask = nil
+        isShowingLogin = false
+        installForceLogoutHandler()
+        LoginManager.shared.startDeviceSessionReplacementWatch()
         await MainActor.run { self.setRoot(BootLoadingViewController(), animated: false) }
 
         do {
@@ -197,6 +204,7 @@ final class AppCoordinator {
             if outcome.canEnterUserGeneratedContent {
                 try await userBlockSessionController.bootstrap(userID: userID)
             }
+            guard routeID == authenticatedRouteID else { return }
 
             switch outcome {
             case .ready(let account, let publicProfile):
@@ -228,6 +236,7 @@ final class AppCoordinator {
                 print("bootstrapAfterLogin 실패: \(error)")
             }
 
+            guard routeID == authenticatedRouteID else { return }
             await MainActor.run { self.showMainTab() }
 
             case .restricted(let state, let account, let publicProfile):
@@ -272,6 +281,7 @@ final class AppCoordinator {
                 }
             }
         } catch {
+            guard routeID == authenticatedRouteID else { return }
             print("[AppCoordinator] bootstrap failed. error=\(error)")
             await MainActor.run { self.showAuthenticatedBootstrapFailure() }
         }
@@ -296,6 +306,7 @@ final class AppCoordinator {
 
     @MainActor
     private func showLogin(windowScene: UIWindowScene) {
+        authenticatedRouteID = UUID()
         self.joinedRoomsStore.clear()
         self.appSessionRuntime.clearJoinedRooms()
         self.currentUserSessionStore.clear()
@@ -327,6 +338,7 @@ final class AppCoordinator {
 
         let loginVC = LoginCompositionRoot.makeLoginViewController(
             authRepository: socialAuthRepository,
+            sessionExitNotice: LoginManager.shared.takeSessionExitNotice(),
             onLoginSuccess: { [weak self] authenticatedUser in
                 guard let self else { return }
                 LoginManager.shared.setAuthenticatedUser(authenticatedUser)
