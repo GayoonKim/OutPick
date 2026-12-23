@@ -6,6 +6,7 @@ enum DeviceSessionError: LocalizedError {
     case missingProviderProof
     case identityChanged
     case sessionNotActive
+    case deliveryStillDraining
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +16,8 @@ enum DeviceSessionError: LocalizedError {
             return "기존 계정과 연결되지 않았습니다."
         case .sessionNotActive:
             return "이 기기의 세션을 활성화하지 못했습니다. 다시 로그인해 주세요."
+        case .deliveryStillDraining:
+            return "이전 기기의 메시지 전송이 아직 끝나지 않았어요. 잠시 후 다시 로그인해 주세요."
         }
     }
 }
@@ -79,17 +82,27 @@ struct DeviceSessionClient {
     }
 
     func confirm() async throws {
+        for attempt in 0..<5 {
+            let state = try await confirmState()
+            if state == "active" { return }
+            guard state == "draining" else { throw DeviceSessionError.sessionNotActive }
+            if attempt < 4 {
+                try await Task.sleep(nanoseconds: 350_000_000)
+            }
+        }
+        throw DeviceSessionError.deliveryStillDraining
+    }
+
+    private func confirmState() async throws -> String {
         let response: [String: Any]
         do {
             response = try await transport.call("confirmDeviceSession", data: [:])
         } catch {
             // 응답을 받지 못해도 서버에서 이미 확정됐을 수 있습니다.
             guard try await isActive() else { throw error }
-            return
+            return "active"
         }
-        guard try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active" else {
-            throw DeviceSessionError.sessionNotActive
-        }
+        return try CloudFunctionResponseDecoder(dictionary: response).string("state")
     }
 
     func isActive() async throws -> Bool {

@@ -41,6 +41,8 @@
       "requiredTests": [
         "DeviceSessionClientTests/recoversCommitAfterLostResponse()",
         "DeviceSessionClientTests/staleSessionCannotCompleteLogin()",
+        "DeviceSessionClientTests/retriesThePreparedSessionAfterDeliveryDrains()",
+        "DeviceSessionClientTests/repeatedDrainDoesNotCompleteLogin()",
         "RealtimeSocketListenerBinderTests/firstBindRegistersExpectedEventSurfaceOnce()",
         "AppRuntimeConfigurationTests/developmentConfigurationAcceptsOnlyDevelopmentBoundaries()",
         "AppRuntimeConfigurationTests/productionConfigurationRequiresCanonicalSocket()",
