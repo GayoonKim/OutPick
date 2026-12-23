@@ -211,11 +211,12 @@ final class AppCoordinator {
             }
 
             // 새 기기 로그인 = 기존 기기 로그아웃 정책 시작점
-            do {
-                try await LoginManager.shared.updateLogDevID()
-            }
-            catch {
-                print("updateLogDevID 실패: \(error)")
+            if !DeviceSessionClient.isEnabled {
+                do {
+                    try await LoginManager.shared.updateLogDevID()
+                } catch {
+                    print("updateLogDevID 실패: \(error)")
+                }
             }
 
             do {

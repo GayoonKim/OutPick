@@ -1,0 +1,97 @@
+import Foundation
+
+enum DeviceSessionError: LocalizedError {
+    case missingProviderProof
+    case identityChanged
+    case sessionNotActive
+
+    var errorDescription: String? {
+        switch self {
+        case .missingProviderProof:
+            return "이번 로그인에서 발급된 자격을 확인하지 못했습니다."
+        case .identityChanged:
+            return "기존 계정과 연결되지 않았습니다."
+        case .sessionNotActive:
+            return "이 기기의 세션을 활성화하지 못했습니다. 다시 로그인해 주세요."
+        }
+    }
+}
+
+struct DeviceSessionClient {
+    struct GoogleCredential {
+        let firebaseCustomToken: String
+        let identityKey: String
+    }
+
+    private let transport: any CloudFunctionsTransporting
+
+    init(transport: any CloudFunctionsTransporting) {
+        self.transport = transport
+    }
+
+    static var isEnabled: Bool {
+        #if DEBUG
+        Bundle.main.bundleIdentifier == "GayoonKim.OutPick.dev"
+            && (Bundle.main.object(forInfoDictionaryKey: "OUTPICK_EXPECTED_FIREBASE_PROJECT_ID") as? String) == "outpick-test"
+            && ProcessInfo.processInfo.arguments.contains("--outpick-device-session-phase1")
+        #else
+        false
+        #endif
+    }
+
+    func begin(provider: AuthProvider) async throws -> String {
+        let response = try await transport.call(
+            "beginDeviceSession", data: ["provider": provider.rawValue]
+        )
+        return try CloudFunctionResponseDecoder(dictionary: response).string("operationID")
+    }
+
+    func prepareGoogle(operationID: String, idToken: String) async throws -> GoogleCredential {
+        let response = try await transport.call(
+            "prepareGoogleDeviceSession",
+            data: ["operationID": operationID, "idToken": idToken]
+        )
+        let decoder = CloudFunctionResponseDecoder(dictionary: response)
+        return try GoogleCredential(
+            firebaseCustomToken: decoder.string("firebaseCustomToken"),
+            identityKey: decoder.string("identityKey")
+        )
+    }
+
+    func prepareKakao(
+        operationID: String,
+        idToken: String,
+        accessToken: String
+    ) async throws -> KakaoFirebaseAuthBridgeResponse {
+        let response = try await transport.call(
+            "prepareKakaoDeviceSession",
+            data: ["operationID": operationID, "idToken": idToken, "accessToken": accessToken]
+        )
+        let decoder = CloudFunctionResponseDecoder(dictionary: response)
+        return try KakaoFirebaseAuthBridgeResponse(
+            firebaseCustomToken: decoder.string("firebaseCustomToken"),
+            identityKey: decoder.string("identityKey"),
+            providerUserID: decoder.string("providerUserID"),
+            email: decoder.optionalString("email")
+        )
+    }
+
+    func confirm() async throws {
+        let response: [String: Any]
+        do {
+            response = try await transport.call("confirmDeviceSession", data: [:])
+        } catch {
+            // 응답을 받지 못해도 서버에서 이미 확정됐을 수 있습니다.
+            guard try await isActive() else { throw error }
+            return
+        }
+        guard try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active" else {
+            throw DeviceSessionError.sessionNotActive
+        }
+    }
+
+    func isActive() async throws -> Bool {
+        let response = try await transport.call("getDeviceSessionState", data: [:])
+        return try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active"
+    }
+}

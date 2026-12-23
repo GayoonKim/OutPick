@@ -27,6 +27,7 @@
         "platform=iOS Simulator,name=iPhone 17 Pro,OS=26.2",
         "-only-testing:OutPickTests/AppRuntimeConfigurationTests",
         "-only-testing:OutPickTests/KeyboardDismissSupportTests",
+        "-only-testing:OutPickTests/DeviceSessionClientTests",
         "-parallel-testing-enabled",
         "NO",
         "-derivedDataPath",
@@ -37,6 +38,8 @@
       "timeoutMs": 1800000,
       "kind": "xcresult",
       "requiredTests": [
+        "DeviceSessionClientTests/recoversCommitAfterLostResponse()",
+        "DeviceSessionClientTests/staleSessionCannotCompleteLogin()",
         "AppRuntimeConfigurationTests/developmentConfigurationAcceptsOnlyDevelopmentBoundaries()",
         "AppRuntimeConfigurationTests/productionConfigurationRequiresCanonicalSocket()",
         "AppRuntimeConfigurationTests/developmentRejectsProductionSocket()",
