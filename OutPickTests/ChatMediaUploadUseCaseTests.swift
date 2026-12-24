@@ -661,6 +661,38 @@ struct ChatMediaUploadUseCaseTests {
         #expect(repository.reserveCalls.map(\.uploadID) == ["first", "second", "third", "retry"])
     }
 
+    @Test func cancelledBatchDoesNotFinalizeAfterLatePut() async throws {
+        let repository = ChatMediaMessageSendingRepositorySpy()
+        let pair = try makeProcessedImage()
+        defer { try? FileManager.default.removeItem(at: pair.originalFileURL) }
+        let target = ChatMediaUploadTarget(attachmentID: "attachment", sourceIndex: 0,
+            path: "room/user/upload/attachment/source", signedURL: URL(string: "https://storage.example/put")!,
+            requiredHeaders: [:], contentType: "image/jpeg", sizeBytes: 3, sha256: "")
+        repository.reserveResult = ChatMediaUploadReservation(uploadID: "batch", clientMutationID: "mutation",
+            processingStatus: .uploading, targets: [target], expiresAt: Date().addingTimeInterval(1000))
+        repository.cancelResult = makeProcessingSnapshot(status: .ready)
+        let uploader = GatedBatchUploader()
+        let useCase = makeUseCase(sendingRepository: repository, foregroundUploader: uploader)
+        let task = Task {
+            try await useCase.enqueueImageProcessing(pairs: [pair], roomID: "room", uploadID: "batch",
+                clientMutationID: "mutation", onReservation: { _ in }, onProgress: { _ in })
+        }
+        for _ in 0..<2000 {
+            if await uploader.startedCount == 1 { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        #expect(await uploader.startedCount == 1)
+        task.cancel()
+        await uploader.open()
+        do {
+            _ = try await task.value
+            Issue.record("세션이 끝난 전송을 성공으로 처리했습니다.")
+        } catch is CancellationError {}
+        #expect(repository.finalizeCallCount == 0)
+        #expect(repository.cancelCallCount == 0)
+        await useCase.finishImageUploadTurn(uploadID: "batch")
+    }
+
     @Test(arguments: [4, Int.max]) func filesInsideBatchRespectConfiguredWidthBeforeFinalize(width: Int) async throws {
         let repository = ChatMediaMessageSendingRepositorySpy()
         let pairs = try (0..<9).map { try makeProcessedImage(index: $0) }

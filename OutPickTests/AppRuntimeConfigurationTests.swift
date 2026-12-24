@@ -20,6 +20,30 @@ struct AppRuntimeConfigurationTests {
 
         #expect(configuration.environment == .development)
         #expect(configuration.socketURL.absoluteString == developmentSocketURL)
+        #expect(configuration.chatMediaRead == nil)
+    }
+
+    @Test func authenticatedMediaReadRequiresDevelopmentHTTPSOriginAndRangeSize() throws {
+        let settings = ["OUTPICK_CHAT_MEDIA_URL": "https://media.invalid", "OUTPICK_CHAT_MEDIA_RANGE_BYTES": "512"]
+        let config = try makeConfiguration(environment: "development", bundleIdentifier: "GayoonKim.OutPick.dev",
+            projectID: "outpick-test", socketURL: developmentSocketURL, media: settings)
+        #expect(config.chatMediaRead?.rangeBytes == 512)
+        #expect(config.chatMediaRead?.origin.absoluteString == "https://media.invalid")
+        for media in [
+            ["OUTPICK_CHAT_MEDIA_URL": "https://media.invalid"],
+            ["OUTPICK_CHAT_MEDIA_URL": "http://media.invalid", "OUTPICK_CHAT_MEDIA_RANGE_BYTES": "512"],
+            ["OUTPICK_CHAT_MEDIA_URL": productionSocketURL, "OUTPICK_CHAT_MEDIA_RANGE_BYTES": "512"],
+            ["OUTPICK_CHAT_MEDIA_URL": "https://media.invalid", "OUTPICK_CHAT_MEDIA_RANGE_BYTES": "0"]
+        ] {
+            expectError(.invalidURL("OUTPICK_CHAT_MEDIA_URL")) {
+                _ = try makeConfiguration(environment: "development", bundleIdentifier: "GayoonKim.OutPick.dev",
+                    projectID: "outpick-test", socketURL: developmentSocketURL, media: media)
+            }
+        }
+        expectError(.invalidURL("OUTPICK_CHAT_MEDIA_URL")) {
+            _ = try makeConfiguration(environment: "production", bundleIdentifier: "GayoonKim.OutPick",
+                projectID: "outpick-664ae", socketURL: productionSocketURL, media: settings)
+        }
     }
 
     @Test func productionConfigurationRequiresCanonicalSocket() throws {
@@ -222,7 +246,8 @@ struct AppRuntimeConfigurationTests {
         projectID: String,
         socketURL: String,
         kakaoNativeAppKey: String? = nil,
-        kakaoURLScheme: String? = nil
+        kakaoURLScheme: String? = nil,
+        media: [String: String] = [:]
     ) throws -> AppRuntimeConfiguration {
         let resolvedKakaoNativeAppKey = kakaoNativeAppKey ?? expectedKakaoNativeAppKey(
             for: environment
@@ -235,7 +260,7 @@ struct AppRuntimeConfigurationTests {
                 "OUTPICK_GOOGLE_REVERSED_CLIENT_ID": "com.googleusercontent.apps.development",
                 "OUTPICK_KAKAO_NATIVE_APP_KEY": resolvedKakaoNativeAppKey,
                 "OUTPICK_KAKAO_URL_SCHEME": kakaoURLScheme ?? "kakao\(resolvedKakaoNativeAppKey)"
-            ],
+            ].merging(media) { _, value in value },
             bundleIdentifier: bundleIdentifier,
             expectedKakaoFingerprint: { environment in
                 AppRuntimeConfiguration.kakaoFingerprint(for: expectedKakaoNativeAppKey(

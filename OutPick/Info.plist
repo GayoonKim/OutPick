@@ -16,6 +16,10 @@
 	<string>$(OUTPICK_KAKAO_URL_SCHEME)</string>
 	<key>OUTPICK_SOCKET_URL</key>
 	<string>$(OUTPICK_SOCKET_URL)</string>
+	<key>OUTPICK_CHAT_MEDIA_URL</key>
+	<string>$(OUTPICK_CHAT_MEDIA_URL)</string>
+	<key>OUTPICK_CHAT_MEDIA_RANGE_BYTES</key>
+	<string>$(OUTPICK_CHAT_MEDIA_RANGE_BYTES)</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>현재 위치를 사용하시겠습니까?</string>
 	<key>NSLocalNetworkUsageDescription</key>

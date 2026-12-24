@@ -230,6 +230,7 @@ final class ChatCoordinator {
             viewModel: container.makeChatRoomViewModel(room: room)
         )
 
+        container.trackMediaSession(of: chatRoomVC)
         chatRoomVC.isRoomSaving = isRoomSaving
         chatRoomVC.router = self
         chatRoomVC.onRouteRemoved = { [weak self] source in

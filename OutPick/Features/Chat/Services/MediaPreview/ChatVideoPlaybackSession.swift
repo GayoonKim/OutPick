@@ -73,6 +73,7 @@ final class ChatVideoPlaybackSession {
     private var revision = UUID()
     private var subscriptions = Set<AnyCancellable>()
     private var statusObserver: NSKeyValueObservation?
+    private var resourceLoader: ChatVideoResourceLoader?
     private var position = CMTime.zero
     private var intendedRate: Float = 0
 
@@ -192,7 +193,18 @@ final class ChatVideoPlaybackSession {
     }
 
     private func installItem(url: URL) {
-        let item = AVPlayerItem(url: url)
+        resourceLoader?.cancel()
+        resourceLoader = nil
+        let item: AVPlayerItem
+        if let client = asset?.readClient, let resource = asset?.resource {
+            let loader = ChatVideoResourceLoader(client: client, resource: resource)
+            let video = AVURLAsset(url: url)
+            video.resourceLoader.setDelegate(loader, queue: .main)
+            resourceLoader = loader
+            item = AVPlayerItem(asset: video)
+        } else {
+            item = AVPlayerItem(url: url)
+        }
         player.replaceCurrentItem(with: item)
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] _, _ in
             Task { @MainActor in
@@ -268,6 +280,8 @@ final class ChatVideoPlaybackSession {
         player.isRestoring = true
         player.pause()
         player.currentItem?.cancelPendingSeeks()
+        resourceLoader?.cancel()
+        resourceLoader = nil
         player.replaceCurrentItem(with: nil)
         player.isRestoring = false
         let lease = asset?.fileLease

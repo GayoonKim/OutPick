@@ -100,6 +100,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     let mediaSelectionUseCase: ChatMediaSelectionUseCase
     var mediaSelectionTasks: [String: Task<Void, Never>] = [:]
     var mediaSessionStopped = false
+    var mediaSessionInvalidated = false
+    var mediaRestoreTask: Task<Void, Never>?
     var mediaConfirmationsInFlight: Set<String> = []
     var mediaNetworkFailed = false
     var mediaRetryIDs: Set<String> = []
@@ -442,7 +444,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         } else {
             prepareInitialDiskImages(readBoundarySeq: mediaInitialReadBoundary)
         }
-        if mediaSessionStopped {
+        if mediaSessionStopped && !mediaSessionInvalidated {
             mediaSessionStopped = false
             if let room { Task { [weak self] in await self?.restoreMediaSession(room: room) } }
         }
@@ -2575,6 +2577,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     func finishStagedMediaPresentation() async {
+        guard !mediaSessionInvalidated else { return }
         await withCheckedContinuation { (completion: CheckedContinuation<Void, Never>) in
             dataSource.apply(dataSource.snapshot(), animatingDifferences: false) {
                 completion.resume()
@@ -2589,6 +2592,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         messageID: String,
         pairs: [ProcessedImage]
     ) -> Bool {
+        guard !mediaSessionInvalidated else { return false }
         guard let pendingMessage = mediaUploadUseCase.makePendingImageMessage(
             roomID: roomID,
             messageID: messageID,
@@ -2617,6 +2621,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     func setPendingImageUploadState(_ state: PendingImageUploadState, for messageID: String) {
+        guard !mediaSessionInvalidated else { return }
         if pendingMediaUploadStore.isServerReady(messageID), state.presentationState == .failure { return }
         guard pendingMediaUploadStore.imageUploadState(for: messageID) != nil,
               (messageWindowStore.message(for: messageID)?.seq ?? 0) == 0 else { return }
@@ -2660,6 +2665,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         messageID: String,
         reservation: ChatMediaUploadReservation
     ) async {
+        guard !mediaSessionInvalidated else { return }
         await outgoingOutboxUseCase.markMediaReservation(messageID: messageID, reservation: reservation)
     }
 
@@ -2667,10 +2673,12 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         messageID: String,
         snapshot: ChatMediaProcessingSnapshot
     ) async {
+        guard !mediaSessionInvalidated else { return }
         await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: snapshot)
     }
 
     func markOutgoingMessageFailed(_ message: ChatMessage, error: Error?) async {
+        guard !mediaSessionInvalidated else { return }
         guard (messageWindowStore.message(for: message.ID)?.seq ?? 0) == 0 else { return }
         await outgoingOutboxUseCase.markFailed(message: message, error: error)
     }
@@ -2681,6 +2689,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         messageID: String,
         prepared: PreparedVideo
     ) -> Bool {
+        guard !mediaSessionInvalidated else { return false }
         guard let pendingMessage = mediaUploadUseCase.makePendingVideoMessage(
             roomID: roomID,
             messageID: messageID,
@@ -2704,6 +2713,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     func setPendingVideoUploadState(_ state: PendingImageUploadState, for messageID: String) {
+        guard !mediaSessionInvalidated else { return }
         if pendingMediaUploadStore.isServerReady(messageID), state.presentationState == .failure { return }
         guard pendingMediaUploadStore.videoUploadState(for: messageID) != nil,
               (messageWindowStore.message(for: messageID)?.seq ?? 0) == 0 else { return }
@@ -2729,6 +2739,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         pairs: [ProcessedImage],
         clientMutationID: String = UUID().uuidString
     ) {
+        guard !mediaSessionInvalidated else { return }
         let task = Task { [weak self] in
             guard let self else { return }
             await self.uploadPendingImageMessage(
@@ -2753,6 +2764,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         prepared: PreparedVideo,
         clientMutationID: String = UUID().uuidString
     ) {
+        guard !mediaSessionInvalidated else { return }
         let task = Task { [weak self] in
             guard let self else { return }
             await self.uploadPendingVideoMessage(
@@ -2772,14 +2784,16 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func restoreMediaOutboxIfNeeded(room: ChatRoom) {
-        guard !didRestoreMediaOutbox, isParticipantPreviewMode == false else { return }
+        guard !mediaSessionInvalidated, !didRestoreMediaOutbox, isParticipantPreviewMode == false else { return }
         didRestoreMediaOutbox = true
-        Task { [weak self] in
-            guard let self else { return }
+        mediaRestoreTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { self.mediaRestoreTask = nil }
             self.mediaSessionStopped = false
             await self.restoreMediaSelections(room: room)
             let records = await self.outgoingOutboxUseCase.pendingMediaRecords(roomID: room.id)
             for record in records {
+                guard !Task.isCancelled, !self.mediaSessionInvalidated else { return }
                 guard let retry = await self.outgoingOutboxUseCase.retryPayload(
                     messageID: record.messageID,
                     room: room
@@ -2805,6 +2819,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                     uploadID: session.uploadID,
                     clientMutationID: session.clientMutationID
                 )
+                guard !Task.isCancelled, !self.mediaSessionInvalidated else { return }
                 switch reconciliation {
                 case .resume(let snapshot):
                     await self.outgoingOutboxUseCase.markMediaProcessing(
@@ -2943,6 +2958,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         isVideo: Bool,
         snapshot: ChatMediaProcessingSnapshot
     ) {
+        guard !mediaSessionInvalidated else { return }
         if isVideo { setPendingVideoUploadState(.waitingForTurn, for: messageID) }
         else { setPendingImageUploadState(.waitingForTurn, for: messageID) }
         let task = Task { [weak self] in
@@ -4121,7 +4137,7 @@ extension ChatViewController {
                         if let self, self.mediaViewportActive { self.mediaViewport.resume(); self.scheduleMediaViewportUpdate() }
                         self?.scheduleMediaExpiryTimer()
                         self?.refreshRoomAccessIfNeeded(force: true)
-                        if let self, self.mediaSessionStopped, self.viewIfLoaded?.window != nil {
+                        if let self, self.mediaSessionStopped, !self.mediaSessionInvalidated, self.viewIfLoaded?.window != nil {
                             self.mediaSessionStopped = false
                             if let room = self.room { await self.restoreMediaSession(room: room) }
                         }

@@ -23,7 +23,8 @@ struct ChatVideoPlaybackResource: Hashable, Sendable {
 
     var original: ChatOriginalResource {
         ChatOriginalResource(path: path, version: generation,
-            maximumBytes: Int(AVAssetExportVideoCompressor.maxChatSourceBytes), mediaExpiresAt: mediaExpiresAt)
+            maximumBytes: Int(AVAssetExportVideoCompressor.maxChatSourceBytes), mediaExpiresAt: mediaExpiresAt,
+            isVideo: true)
     }
 }
 

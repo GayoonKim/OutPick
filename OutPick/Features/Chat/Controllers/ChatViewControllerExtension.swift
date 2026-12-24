@@ -166,6 +166,7 @@ extension ChatViewController {
                 uploadID: messageID,
                 clientMutationID: clientMutationID,
                 onWaitingForSlot: { [weak self] in
+                    guard self?.mediaSessionInvalidated == false, !Task.isCancelled else { return }
                     await self?.outgoingOutboxUseCase.markMediaAttempt(messageID: messageID,
                         clientMutationID: clientMutationID, kind: "images")
                     await MainActor.run {
@@ -185,9 +186,11 @@ extension ChatViewController {
                     }
                 }
             )
+            guard !mediaSessionInvalidated else { return nil }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
             return snapshot
         } catch {
+            guard !mediaSessionInvalidated else { return nil }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }
@@ -223,6 +226,7 @@ extension ChatViewController {
                 uploadID: messageID,
                 clientMutationID: clientMutationID,
                 onWaitingForSlot: { [weak self] in
+                    guard self?.mediaSessionInvalidated == false, !Task.isCancelled else { return }
                     await self?.outgoingOutboxUseCase.markMediaAttempt(messageID: messageID,
                         clientMutationID: clientMutationID, kind: "video")
                     await MainActor.run {
@@ -242,6 +246,7 @@ extension ChatViewController {
                     }
                 }
             )
+            guard !mediaSessionInvalidated else { return }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
             await monitorMediaProcessing(
                 roomID: roomID,
@@ -255,6 +260,7 @@ extension ChatViewController {
                 await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
             }
         } catch {
+            guard !mediaSessionInvalidated else { return }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }
@@ -305,6 +311,7 @@ extension ChatViewController {
             }
             if alreadyConfirmed { return }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return }
             if snapshot.processingStatus == .ready {
                 await MainActor.run {
                     self.pendingMediaUploadStore.markServerReady(for: messageID)
@@ -313,9 +320,11 @@ extension ChatViewController {
                 }
                 // Socket 누락 시에도 공개 원본 메시지를 읽어 같은 수신 경로로 확정한다.
                 if let confirmed = try? await mediaUploadUseCase.confirmedMessage(roomID: roomID, messageID: messageID) {
+                    guard !mediaSessionInvalidated, !Task.isCancelled else { return }
                     await handleIncomingMessage(confirmed)
                 }
             }
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return }
             let isTerminal = await MainActor.run { () -> Bool in
                 let setState: (ChatPendingMediaUploadState) -> Void = { state in
                     if isVideo {
@@ -371,6 +380,7 @@ extension ChatViewController {
                 }
             }
         }
+        guard !mediaSessionInvalidated else { return }
         if Task.isCancelled || consecutiveFailures >= 3 {
             await outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(messageID: messageID)
             if let terminal = try? await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,

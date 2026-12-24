@@ -5,17 +5,20 @@ struct ChatOriginalResource: Hashable, Sendable {
     let version: String
     let maximumBytes: Int
     let mediaExpiresAt: Date?
+    let isVideo: Bool
 
     init(
         path: String,
         version: String = "path-v1",
         maximumBytes: Int = ChatPhotoSizePolicy.maximumFileBytes,
-        mediaExpiresAt: Date? = nil
+        mediaExpiresAt: Date? = nil,
+        isVideo: Bool = false
     ) {
         self.path = path.trimmingCharacters(in: .whitespacesAndNewlines)
         self.version = version
         self.maximumBytes = maximumBytes
         self.mediaExpiresAt = mediaExpiresAt
+        self.isVideo = isVideo
     }
 
     var fileExtension: String {

@@ -131,7 +131,7 @@ enum AppCompositionRoot {
             gapRecoveryLoader: FirebaseChatRealtimeGapRecoveryLoader(db: db),
             userBlockVisibilityStore: userBlockVisibilityStore,
             onSessionReplaced: { uid, operationID in
-                await LoginManager.shared.handleSocketDeviceReplacement(uid: uid, operationID: operationID)
+                await LoginManager.shared.handleDeviceReplacement(uid: uid, operationID: operationID)
             }
         )
         BannerManager.shared.configure(

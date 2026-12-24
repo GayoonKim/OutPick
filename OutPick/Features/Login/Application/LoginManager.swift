@@ -48,6 +48,7 @@ final class LoginManager {
     /// 강제 로그아웃이 필요할 때 AppCoordinator로 라우팅을 위임하기 위한 콜백
     /// - 참고: AppCoordinator에서 주입합니다.
     var onForceLogout: (() -> Void)?
+    var onDeviceSessionReplaced: (@MainActor () -> Void)?
 
     // MARK: - 중복 로그인 리스너 상태
     // Firestore 리스너는 attach 직후(캐시 → 서버) 여러 번 호출될 수 있어요.
@@ -364,7 +365,7 @@ final class LoginManager {
     }
 
     @MainActor
-    func handleSocketDeviceReplacement(uid: String, operationID: String) async {
+    func handleDeviceReplacement(uid: String, operationID: String) async {
         guard DeviceSessionClient.isEnabled, let user = Auth.auth().currentUser,
               authenticatedUser?.identityKey == uid, user.uid == uid,
               let token = try? await user.getIDTokenResult(),
@@ -376,6 +377,7 @@ final class LoginManager {
     @MainActor
     private func handleConfirmedDeviceReplacement() {
         guard authenticatedUser != nil else { return }
+        onDeviceSessionReplaced?()
         sessionExitNotice = "다른 기기에서 로그인해 이 기기에서 로그아웃됐어요."
         clearSessionAndNotifyForceLogout(localKakaoLogout: true)
     }

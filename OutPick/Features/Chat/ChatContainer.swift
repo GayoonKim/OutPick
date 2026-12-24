@@ -11,8 +11,17 @@ import Foundation
 @MainActor
 final class ChatContainer {
     private let messageCacheSession = ChatMessageCacheSession()
+    private let chatControllers = NSHashTable<ChatViewController>.weakObjects()
+
+    func trackMediaSession(of controller: ChatViewController) {
+        chatControllers.add(controller)
+    }
 
     func invalidateMessageCacheSession() {
+        for controller in chatControllers.allObjects {
+            controller.invalidateMediaSession()
+        }
+        chatControllers.removeAllObjects()
         chatRoomSearchSessionUseCase.stop()
         messageCacheSession.invalidate()
         originalFiles.invalidateSession()
@@ -96,7 +105,10 @@ final class ChatContainer {
             persistence: persistence.outboxStore, root: selectionRoot
         ), limits: mediaLimits)
         self.firebaseRepositories = repositories
-        let signedDownloads = ChatMediaSignedDownloadService()
+        let readClient = (try? AppRuntimeConfiguration.load().chatMediaRead).map {
+            ChatMediaReadClient(configuration: $0)
+        }
+        let signedDownloads = ChatMediaSignedDownloadService(readClient: readClient)
 #if DEBUG
         signedDownloads.httpQA = ChatSignedURLHTTPQA.enabledForCurrentProcess()
         signedDownloads.boundaryQA = ChatMediaBoundaryQA.enabledForCurrentProcess()
@@ -116,7 +128,8 @@ final class ChatContainer {
         )
         self.originalFiles = originalFiles
         let playbackResolver = DefaultChatVideoPlaybackResolver(
-            repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads), originalFiles: originalFiles)
+            repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads),
+            originalFiles: originalFiles, readClient: readClient)
         self.chatVideoPlaybackResolver = playbackResolver
         self.storageDownloadURLCache = playbackResolver
         let searchDeletionFence = ChatSearchDeletionFence()

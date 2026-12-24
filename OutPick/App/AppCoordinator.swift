@@ -171,6 +171,9 @@ final class AppCoordinator {
     }
 
     private func installForceLogoutHandler() {
+        LoginManager.shared.onDeviceSessionReplaced = { [weak self] in
+            self?.chatContainer?.invalidateMessageCacheSession()
+        }
         // 강제 로그아웃 이벤트는 콜백으로 수신해 루트 라우팅을 변경
         LoginManager.shared.onForceLogout = { [weak self] in
             guard let self else { return }
@@ -329,6 +332,7 @@ final class AppCoordinator {
         // 로그인 화면으로 들어갈 땐 강제로그아웃 콜백을 해제해도 됨(이미 로그아웃 상태/또는 루트가 로그인)
         // 중복 라우팅(콜백 재호출) 방지 목적
         LoginManager.shared.onForceLogout = nil
+        LoginManager.shared.onDeviceSessionReplaced = nil
 
         // 이미 로그인 화면이면 또 갈 필요 없음
         if isShowingLogin { return }

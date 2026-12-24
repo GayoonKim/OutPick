@@ -441,6 +441,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 try Task.checkCancellation()
             }
         }
+        try Task.checkCancellation()
         await onReservation(reservation)
         #if DEBUG
         print("[MediaQA] event=batch_reserved messageID=\(uploadID) uptime=\(ProcessInfo.processInfo.systemUptime)")
@@ -475,8 +476,10 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                                     throw ChatMediaUploadError.invalidUploadContract
                                 }
                                 _ = try await foregroundUploader.upload(source: source, target: target) { value in
+                                    guard !Task.isCancelled else { return }
                                     progress.update(index: index, fraction: value)
                                 }
+                                try Task.checkCancellation()
                                 progress.update(index: index, fraction: 1)
                             }
                         }
@@ -490,6 +493,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                     lastUploadError = error
                     // 진행 중 PUT이 모두 종료된 뒤 finalize로 응답 유실/실제 누락을 구분한다.
                 }
+                try Task.checkCancellation()
                 do {
                     #if DEBUG
                     print("[MediaQA] event=batch_finalize_started messageID=\(uploadID) uptime=\(ProcessInfo.processInfo.systemUptime)")
@@ -500,6 +504,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                         clientMutationID: clientMutationID,
                         kind: kind
                     ) }
+                    try Task.checkCancellation()
                     onProgress(1)
                     return snapshot
                 } catch ChatMediaUploadError.uploadIncomplete {
@@ -512,6 +517,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 ) }
             }
         } catch {
+            try Task.checkCancellation()
             // 예약 이후의 로컬/전송 실패는 server slot과 source를 즉시 정리한다.
             // cancel/ready 경합에서 ready가 이기면 실패 버블로 만들지 않고 그대로 수렴한다.
             if let canceled = try? await sendingRepository.cancelMediaUpload(
@@ -519,6 +525,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 uploadID: uploadID,
                 clientMutationID: clientMutationID
             ), canceled.processingStatus == .ready {
+                try Task.checkCancellation()
                 return canceled
             }
             throw error
@@ -541,8 +548,13 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         var attempt = 0
         while true {
             try Task.checkCancellation()
-            do { return try await operation() }
+            do {
+                let result = try await operation()
+                try Task.checkCancellation()
+                return result
+            }
             catch {
+                try Task.checkCancellation()
                 guard ChatMediaTransportFailurePolicy.isTransient(error), attempt < 2 else { throw error }
                 attempt += 1
                 try await sleep(UInt64(attempt))

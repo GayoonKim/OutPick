@@ -160,17 +160,21 @@ final class ChatMediaSignedDownloadService {
 #endif
     private let repository: any ChatMediaURLRepository
     private let http: any ChatMediaHTTPDownloading
+    private let readClient: ChatMediaReadClient?
     private let now: () -> Date
     private var tickets: [ChatMediaURLRequest: ChatMediaURLTicket] = [:]
     private var flights: [ChatMediaURLRequest: (UUID, Task<ChatMediaURLTicket, Error>)] = [:]
+    private var downloads: [UUID: Task<(URL, Int), Error>] = [:]
     private var resources: [String: ChatOriginalResource] = [:]
     private var removedPaths = Set<String>()
     private var expiryTimer: Timer?
     private var valid = true
 
     init(repository: any ChatMediaURLRepository = CloudFunctionsChatMediaURLRepository(),
-         http: any ChatMediaHTTPDownloading = ChatMediaHTTPDownloader(), now: @escaping () -> Date = Date.init) {
+         http: any ChatMediaHTTPDownloading = ChatMediaHTTPDownloader(),
+         readClient: ChatMediaReadClient? = nil, now: @escaping () -> Date = Date.init) {
         self.repository = repository; self.http = http; self.now = now
+        self.readClient = readClient
     }
 
     func register(_ resource: ChatOriginalResource) { resources[resource.path] = resource }
@@ -180,7 +184,10 @@ final class ChatMediaSignedDownloadService {
         boundaryQA?.event("sessionInvalidated")
 #endif
         valid = false; tickets.removeAll(); resources.removeAll(); expiryTimer?.invalidate()
+        readClient?.invalidateSession()
         flights.values.forEach { $0.1.cancel() }; flights.removeAll()
+        downloads.values.forEach { $0.cancel() }
+        downloads.removeAll()
     }
     func remove(path: String) {
 #if DEBUG
@@ -257,12 +264,37 @@ final class ChatMediaSignedDownloadService {
         try await file(resource: resource, maxBytes: maxBytes, to: destination)
     }
     func file(resource: ChatOriginalResource, maxBytes: Int, to destination: URL) async throws {
+        if let readClient {
+            try validate(resource)
+            try await readClient.file(resource, to: destination)
+            do {
+                try validate(resource)
+                let size = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= maxBytes else { throw ImageCachePipelineError.imageTooLarge }
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+            return
+        }
         for attempt in 0..<2 {
             let ticket = try await ticket(for: resource, forceRefresh: attempt > 0)
 #if DEBUG
             try await boundaryQA?.beforeDownload(resource, ticket: ticket, attempt: attempt)
 #endif
-            let (temporary, status) = try await http.download(ticket.url)
+            try validate(resource)
+            let id = UUID()
+            let download = Task { [http] in
+                try Task.checkCancellation()
+                return try await http.download(ticket.url)
+            }
+            downloads[id] = download
+            defer { downloads[id] = nil }
+            let (temporary, status) = try await withTaskCancellationHandler {
+                try await download.value
+            } onCancel: {
+                download.cancel()
+            }
             defer {
                 try? FileManager.default.removeItem(at: temporary)
 #if DEBUG
@@ -307,7 +339,11 @@ final class ChatMediaSignedDownloadService {
         try await self.file(path: path, maxBytes: maxBytes, to: file)
         return try Data(contentsOf: file)
     }
-    deinit { expiryTimer?.invalidate(); flights.values.forEach { $0.1.cancel() } }
+    deinit {
+        expiryTimer?.invalidate()
+        flights.values.forEach { $0.1.cancel() }
+        downloads.values.forEach { $0.cancel() }
+    }
 }
 
 struct SignedChatVideoPlaybackURLRepository: ChatVideoPlaybackURLRepository {

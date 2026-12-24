@@ -1,10 +1,51 @@
 import AVFoundation
+import Combine
 import UIKit
 import XCTest
 @testable import OutPick
 
 @MainActor
 final class ChatVideoPlaybackSessionTests: XCTestCase {
+    func testPlayerLoadsAuthenticatedRangesAndStopsOnSessionEnd() async throws {
+        let source = try await syntheticVideo()
+        defer { try? FileManager.default.removeItem(at: source) }
+        let bytes = try Data(contentsOf: source)
+        var requests: [String] = []
+        let client = ChatMediaReadClient(
+            configuration: .init(origin: URL(string: "https://media.invalid")!, rangeBytes: 512),
+            credentials: { .init(uid: "user", operationID: "A", idToken: "id", appCheck: "app") },
+            download: { request in
+                let range = try XCTUnwrap(request.value(forHTTPHeaderField: "Range"))
+                requests.append(range)
+                let bounds = range.dropFirst("bytes=".count).split(separator: "-").compactMap { Int($0) }
+                guard bounds.count == 2, bounds[0] < bytes.count else { throw ChatVideoPlaybackError.invalidResponse }
+                let start = bounds[0], end = min(bounds[1], bytes.count - 1)
+                let headers = ["Content-Type": "video/mp4", "X-OutPick-Generation": "123",
+                               "X-OutPick-Size": String(bytes.count), "Content-Range": "bytes \(start)-\(end)/\(bytes.count)"]
+                let response = try XCTUnwrap(HTTPURLResponse(url: request.url!, statusCode: 206,
+                    httpVersion: "HTTP/1.1", headerFields: headers))
+                let part = source.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+                try bytes.subdata(in: start..<(end + 1)).write(to: part)
+                return (part, response)
+            }
+        )
+        let video = try XCTUnwrap(ChatVideoPlaybackResource(roomID: "room", messageID: "message", attachmentID: "attachment",
+            path: "gs://ready/rooms/room/messages/message/attachments/attachment/display",
+            generation: "123", mediaExpiresAt: Date().addingTimeInterval(600)))
+        let asset = ChatVideoPlaybackAsset(url: URL(string: "outpick-chat-video://media/fixture")!,
+            storagePath: video.path, resource: video, readClient: client)
+        let resolver = SessionPlaybackResolver(asset: asset, now: Date.init)
+        let session = ChatVideoPlaybackSession(asset: asset, resolver: resolver)
+        defer { session.close() }
+        session.start()
+        await waitUntil { session.player.currentItem?.status == .readyToPlay }
+        XCTAssertGreaterThan(requests.count, 1)
+        resolver.invalidateSession()
+        XCTAssertEqual(session.state, .closed)
+        XCTAssertNil(session.player.currentItem)
+        XCTAssertFalse(session.canSave)
+    }
+
     func testExpiredEntryWithoutAssetDoesNotResolveOrCreatePlayerItem() {
         let unused = ChatVideoPlaybackAsset(url: URL(fileURLWithPath: "/unused"), storagePath: "unused")
         let resolver = SessionPlaybackResolver(asset: unused, now: Date.init)
@@ -251,6 +292,9 @@ final class ChatVideoPlaybackSessionTests: XCTestCase {
 
 @MainActor
 private final class SessionPlaybackResolver: ChatVideoPlaybackResolving {
+    private let invalidation = PassthroughSubject<String?, Never>()
+    var invalidations: AnyPublisher<String?, Never> { invalidation.eraseToAnyPublisher() }
+    func invalidateSession() { invalidation.send(nil) }
     var asset: ChatVideoPlaybackAsset
     let now: () -> Date
     var calls = 0

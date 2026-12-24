@@ -9,6 +9,7 @@ struct ChatVideoPlaybackAsset: Equatable {
     var fileLease: ChatOriginalFileLease? = nil
     var resource: ChatVideoPlaybackResource? = nil
     var urlExpiresAt: Date? = nil
+    var readClient: ChatMediaReadClient? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.storagePath == rhs.storagePath && lhs.sourcePath == rhs.sourcePath &&
@@ -69,6 +70,7 @@ enum ChatMediaPreviewError: LocalizedError, Equatable {
 final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatStorageURLResolving {
     private let repository: any ChatVideoPlaybackURLRepository
     private let originalFiles: any ChatOriginalFileLoading
+    private let readClient: ChatMediaReadClient?
     private let now: () -> Date
     private var urls: [ChatVideoPlaybackResource: ChatVideoPlaybackURL] = [:]
     private var flights: [ChatVideoPlaybackResource: (UUID, Task<ChatVideoPlaybackURL, Error>)] = [:]
@@ -78,9 +80,11 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
     private(set) var isSessionValid = true
     var invalidations: AnyPublisher<String?, Never> { invalidationSubject.eraseToAnyPublisher() }
 
-    init(repository: any ChatVideoPlaybackURLRepository, originalFiles: any ChatOriginalFileLoading, now: @escaping () -> Date = Date.init) {
+    init(repository: any ChatVideoPlaybackURLRepository, originalFiles: any ChatOriginalFileLoading,
+         readClient: ChatMediaReadClient? = nil, now: @escaping () -> Date = Date.init) {
         self.repository = repository
         self.originalFiles = originalFiles
+        self.readClient = readClient
         self.now = now
     }
 
@@ -126,6 +130,12 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
             } catch { await lease.release(); throw error }
         }
         try validate(resource)
+        if let readClient {
+            // AVFoundation은 이 식별자에 대한 읽기를 앱의 resource loader로 전달한다.
+            let url = URL(string: "outpick-chat-video://media/\(UUID().uuidString)")!
+            return ChatVideoPlaybackAsset(url: url, storagePath: resource.path, sourcePath: resource.path,
+                                          resource: resource, readClient: readClient)
+        }
         urls = urls.filter { $0.value.urlExpiresAt > now() && $0.key.mediaExpiresAt > now() }
         let ticket: ChatVideoPlaybackURL
         if !forceRefresh, let cached = urls[resource] { ticket = cached }

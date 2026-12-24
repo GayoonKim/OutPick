@@ -3,6 +3,7 @@ import PhotosUI
 
 extension ChatViewController {
     func startMediaSelection(_ results: [PHPickerResult], room: ChatRoom) {
+        guard !mediaSessionInvalidated else { return }
         let id = UUID().uuidString
         #if DEBUG
         print("[MediaQA] event=selection_started selectionID=\(id) count=\(results.count) uptime=\(ProcessInfo.processInfo.systemUptime) epoch=\(Date().timeIntervalSince1970)")
@@ -93,7 +94,9 @@ extension ChatViewController {
             // 확보 완료 선택은 durable 원본을 남겨 다음 진입의 대표 실패 버블로 복원한다.
         }
         // 최종 묶음을 선택 순서대로 모두 표시·보존한 다음 FIFO에 넣는다.
+        guard !mediaSessionInvalidated else { return }
         if !committedIDs.isEmpty { await finishStagedMediaPresentation() }
+        guard !mediaSessionInvalidated else { return }
         await mediaUploadUseCase.registerProcessingBatches(uploadIDs: committedIDs)
         for id in committedIDs {
             await startPreservedSelectionChunk(id, selectionID: selection.selectionID, room: room)
@@ -103,6 +106,10 @@ extension ChatViewController {
 
     private func startPreservedSelectionChunk(_ id: String, selectionID: String, room: ChatRoom) async {
         guard let payload = await outgoingOutboxUseCase.retryPayload(messageID: id, room: room) else {
+            await mediaUploadUseCase.finishImageUploadTurn(uploadID: id)
+            return
+        }
+        guard !mediaSessionInvalidated else {
             await mediaUploadUseCase.finishImageUploadTurn(uploadID: id)
             return
         }
@@ -124,6 +131,14 @@ extension ChatViewController {
         }
     }
 
+    func invalidateMediaSession() {
+        guard !mediaSessionInvalidated else { return }
+        mediaSessionInvalidated = true
+        mediaRestoreTask?.cancel()
+        mediaRestoreTask = nil
+        stopMediaSelectionSession(reason: "session_invalidated")
+    }
+
     func stopMediaSelectionSession(reason: String = #function) {
         #if DEBUG
         for id in mediaSelectionTasks.keys {
@@ -133,6 +148,7 @@ extension ChatViewController {
         mediaSessionStopped = true
         mediaSelectionTasks.values.forEach { $0.cancel() }
         pendingMediaUploadStore.cancelAllTasks()
+        guard !mediaSessionInvalidated else { return }
         for id in pendingMediaUploadStore.activeMessageIDs {
             if pendingMediaUploadStore.imageUploadState(for: id) != nil { setPendingImageUploadState(.failed, for: id) }
             if pendingMediaUploadStore.videoUploadState(for: id) != nil { setPendingVideoUploadState(.failed, for: id) }
@@ -152,6 +168,7 @@ extension ChatViewController {
     }
 
     func canRestartMedia(messageID: String, roomID: String) async -> Bool {
+        guard !mediaSessionInvalidated else { return false }
         guard let session = await outgoingOutboxUseCase.mediaSessionPayload(messageID: messageID) else { return true }
         do {
             let status = try await mediaUploadUseCase.mediaProcessingStatus(roomID: roomID,
@@ -209,13 +226,14 @@ extension ChatViewController {
         for record in records where record.processingStatus == "ready" {
             guard !mediaSessionStopped else { return }
             if let message = try? await mediaUploadUseCase.confirmedMessage(roomID: room.id, messageID: record.messageID) {
+                guard !mediaSessionInvalidated else { return }
                 await handleIncomingMessage(message)
             }
         }
     }
 
     func retryMediaSelection(_ selection: ChatMediaSelection, room: ChatRoom) {
-        guard mediaSelectionTasks[selection.selectionID] == nil else { return }
+        guard !mediaSessionInvalidated, mediaSelectionTasks[selection.selectionID] == nil else { return }
         mediaSessionStopped = false
         mediaNetworkFailed = false
         mediaFailedSelectionIDs.remove(selection.selectionID)
@@ -226,8 +244,9 @@ extension ChatViewController {
                 await self.processMediaSelection(selection, room: room)
                 await self.mediaSelectionUseCase.endSelection(selection.selectionID)
             } catch { }
-            self.removeMessageFromWindow(messageID: selection.selectionID)
             self.mediaSelectionTasks.removeValue(forKey: selection.selectionID)
+            guard !self.mediaSessionInvalidated else { return }
+            self.removeMessageFromWindow(messageID: selection.selectionID)
             if !self.mediaSessionStopped { await self.restoreMediaSelections(room: room) }
         }
         reconfigureMessageItem(messageID: selection.selectionID)
