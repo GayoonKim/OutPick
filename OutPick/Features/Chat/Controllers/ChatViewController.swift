@@ -3481,7 +3481,6 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 
                 cell.commands = ChatMessageCellCommands(
                     openMedia: { [weak self] messageID, attachmentIndex in
-                        guard self?.isParticipantPreviewMode == false else { return }
                         self?.openMedia(messageID: messageID, attachmentIndex: attachmentIndex)
                     },
                     openSenderProfile: { [weak self] messageID in
@@ -3830,12 +3829,13 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func openMedia(messageID: String, attachmentIndex: Int) {
-        guard isParticipantPreviewMode == false else { return }
-        guard let currentMessage = messageForCommand(messageID: messageID) else { return }
+        guard !mediaSessionInvalidated, roomAccessPresentation != .closed,
+              let currentMessage = messageForCommand(messageID: messageID), !currentMessage.isDeleted else { return }
         let attachments = currentMessage.displayableAttachments
         guard attachmentIndex >= 0, attachmentIndex < attachments.count else { return }
         if let expiry = currentMessage.mediaExpiresAt, expiry <= Date() {
             reconfigureMessageItems(messageIDs: [messageID])
+            return
         }
         let attachment = attachments[attachmentIndex]
 

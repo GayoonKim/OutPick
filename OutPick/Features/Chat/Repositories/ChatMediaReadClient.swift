@@ -11,18 +11,12 @@ private final class ChatMediaRedirectGuard: NSObject, URLSessionTaskDelegate {
 }
 
 @MainActor
-final class ChatMediaReadClient {
+final class ChatMediaReadClient: ChatVideoChunkReading {
     struct Credentials {
         let uid: String
         let operationID: String
         let idToken: String
         let appCheck: String
-    }
-
-    struct VideoChunk {
-        let data: Data
-        let size: Int
-        let contentType: String
     }
 
     private let configuration: AppRuntimeConfiguration.ChatMediaRead
@@ -135,7 +129,7 @@ final class ChatMediaReadClient {
         }
     }
 
-    func videoChunk(_ resource: ChatOriginalResource, offset: Int, limit: Int) async throws -> VideoChunk {
+    func videoChunk(_ resource: ChatOriginalResource, offset: Int, limit: Int) async throws -> ChatVideoChunk {
         guard offset >= 0, offset < resource.maximumBytes, limit > 0 else {
             throw ChatVideoPlaybackError.invalidResponse
         }
@@ -145,7 +139,7 @@ final class ChatMediaReadClient {
         guard let type = response.mimeType, type.hasPrefix("video/") else {
             throw ChatVideoPlaybackError.invalidResponse
         }
-        return VideoChunk(data: try Data(contentsOf: file), size: size, contentType: type)
+        return ChatVideoChunk(data: try Data(contentsOf: file), size: size, contentType: type)
     }
 
     func file(_ resource: ChatOriginalResource, to destination: URL) async throws {
@@ -155,6 +149,23 @@ final class ChatMediaReadClient {
             try FileManager.default.moveItem(at: file, to: destination)
             return
         }
+        try await saveVideo(resource, to: destination) { try self.validate(resource) }
+    }
+}
+
+struct ChatVideoChunk {
+    let data: Data
+    let size: Int
+    let contentType: String
+}
+
+@MainActor
+protocol ChatVideoChunkReading {
+    func videoChunk(_ resource: ChatOriginalResource, offset: Int, limit: Int) async throws -> ChatVideoChunk
+}
+
+extension ChatVideoChunkReading {
+    func saveVideo(_ resource: ChatOriginalResource, to destination: URL, validate: () throws -> Void) async throws {
         let staging = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: staging) }
         guard FileManager.default.createFile(atPath: staging.path, contents: nil) else {
@@ -178,7 +189,7 @@ final class ChatMediaReadClient {
             try? handle.close()
             throw error
         }
-        try validate(resource)
+        try validate()
         try FileManager.default.moveItem(at: staging, to: destination)
     }
 }

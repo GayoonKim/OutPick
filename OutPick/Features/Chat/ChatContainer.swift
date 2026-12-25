@@ -118,10 +118,7 @@ final class ChatContainer {
             persistence: persistence.outboxStore, root: selectionRoot
         ), limits: mediaLimits)
         self.firebaseRepositories = repositories
-        let readClient = (try? AppRuntimeConfiguration.load().chatMediaRead).map {
-            ChatMediaReadClient(configuration: $0)
-        }
-        let signedDownloads = ChatMediaSignedDownloadService(readClient: readClient)
+        let signedDownloads = ChatMediaSignedDownloadService()
 #if DEBUG
         signedDownloads.httpQA = ChatSignedURLHTTPQA.enabledForCurrentProcess()
         signedDownloads.boundaryQA = ChatMediaBoundaryQA.enabledForCurrentProcess()
@@ -142,7 +139,7 @@ final class ChatContainer {
         self.originalFiles = originalFiles
         let playbackResolver = DefaultChatVideoPlaybackResolver(
             repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads),
-            originalFiles: originalFiles, readClient: readClient)
+            originalFiles: originalFiles, readClient: signedDownloads)
         self.chatVideoPlaybackResolver = playbackResolver
         self.storageDownloadURLCache = playbackResolver
         let searchDeletionFence = ChatSearchDeletionFence()

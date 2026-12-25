@@ -9,7 +9,7 @@ struct ChatVideoPlaybackAsset: Equatable {
     var fileLease: ChatOriginalFileLease? = nil
     var resource: ChatVideoPlaybackResource? = nil
     var urlExpiresAt: Date? = nil
-    var readClient: ChatMediaReadClient? = nil
+    var readClient: (any ChatVideoChunkReading)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.storagePath == rhs.storagePath && lhs.sourcePath == rhs.sourcePath &&
@@ -70,7 +70,7 @@ enum ChatMediaPreviewError: LocalizedError, Equatable {
 final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatStorageURLResolving {
     private let repository: any ChatVideoPlaybackURLRepository
     private let originalFiles: any ChatOriginalFileLoading
-    private let readClient: ChatMediaReadClient?
+    private let readClient: (any ChatVideoChunkReading)?
     private let now: () -> Date
     private var urls: [ChatVideoPlaybackResource: ChatVideoPlaybackURL] = [:]
     private var flights: [ChatVideoPlaybackResource: (UUID, Task<ChatVideoPlaybackURL, Error>)] = [:]
@@ -81,7 +81,7 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
     var invalidations: AnyPublisher<String?, Never> { invalidationSubject.eraseToAnyPublisher() }
 
     init(repository: any ChatVideoPlaybackURLRepository, originalFiles: any ChatOriginalFileLoading,
-         readClient: ChatMediaReadClient? = nil, now: @escaping () -> Date = Date.init) {
+         readClient: (any ChatVideoChunkReading)? = nil, now: @escaping () -> Date = Date.init) {
         self.repository = repository
         self.originalFiles = originalFiles
         self.readClient = readClient

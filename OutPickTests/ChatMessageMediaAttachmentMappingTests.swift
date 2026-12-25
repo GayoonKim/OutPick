@@ -10,6 +10,19 @@ import Testing
 @testable import OutPick
 
 struct ChatMessageMediaAttachmentMappingTests {
+    @Test func hiddenAndUnreadyAttachmentsAreExcludedFromPreview() throws {
+        let items: [[String: Any]] = ["a", "b", "c"].enumerated().map { index, id in
+            ["attachmentID": id, "type": "image", "index": index, "isHidden": id == "b",
+             "pathThumb": "rooms/r/messages/m/attachments/\(id)/thumbnail",
+             "pathOriginal": "rooms/r/messages/m/attachments/\(id)/display"]
+        }
+        let message = try #require(ChatMessage.from([
+            "ID": "m", "roomID": "r", "seq": 1, "senderUID": "u", "sentAt": "2026-12-25T00:00:00Z",
+            "mediaContractVersion": 3, "readyAttachmentIDs": ["a", "b"], "attachments": items
+        ]))
+        #expect(message.displayableAttachments.map(\.attachmentID) == ["a"])
+    }
+
     @Test func directUploadAttachmentPreservesServerRetentionAndGenerationContract() throws {
         let message = try #require(ChatMessage.from([
             "ID": "message-1",

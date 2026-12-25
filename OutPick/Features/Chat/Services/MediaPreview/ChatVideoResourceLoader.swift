@@ -4,12 +4,12 @@ import UniformTypeIdentifiers
 /// AVFoundation이 요청한 위치부터 필요한 바이트만 순서대로 전달한다.
 @MainActor
 final class ChatVideoResourceLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
-    private let client: ChatMediaReadClient
+    private let client: any ChatVideoChunkReading
     private let resource: ChatOriginalResource
     private(set) var terminalError: ChatVideoPlaybackError?
     private var requests: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(client: ChatMediaReadClient, resource: ChatVideoPlaybackResource) {
+    init(client: any ChatVideoChunkReading, resource: ChatVideoPlaybackResource) {
         self.client = client
         self.resource = resource.original
     }

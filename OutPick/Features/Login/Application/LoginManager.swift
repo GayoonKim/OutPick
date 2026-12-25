@@ -496,6 +496,17 @@ final class LoginManager {
     }
 
     @MainActor
+    func mediaSessionReplacementHandler() -> @MainActor () -> Void {
+        let checkID = sessionCheckID
+        let uid = authenticatedUser?.identityKey
+        return { [weak self] in
+            guard let self, DeviceSessionClient.isEnabled, let uid,
+                  self.authenticatedUser?.identityKey == uid, self.sessionCheckID == checkID else { return }
+            self.handleConfirmedDeviceReplacement()
+        }
+    }
+
+    @MainActor
     func handleDeviceReplacement(uid: String, operationID: String) async {
         guard DeviceSessionClient.isEnabled, let user = Auth.auth().currentUser,
               authenticatedUser?.identityKey == uid, user.uid == uid,

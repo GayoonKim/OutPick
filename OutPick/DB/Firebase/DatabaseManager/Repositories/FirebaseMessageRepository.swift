@@ -47,6 +47,9 @@ final class FirebaseMessageRepository: FirebaseMessageRepositoryProtocol {
         let snapshot = try await db.collection("Rooms").document(roomID)
             .collection("Messages").document(messageID).getDocument(source: .server)
         guard var data = snapshot.data() else { return nil }
+        if let visibility = data["moderationVisibilityState"] as? String, visibility != "visible" {
+            return nil
+        }
         data["ID"] = messageID
         data["roomID"] = roomID
         guard let message = ChatMessage.from(data), message.seq > 0 else {
