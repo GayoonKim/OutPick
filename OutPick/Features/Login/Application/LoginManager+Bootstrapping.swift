@@ -15,16 +15,19 @@ extension LoginManager: LoginBootstrappingProtocol {
         joinedRoomsStore: JoinedRoomsSessionStoring,
         joinedRoomsRuntime: JoinedRoomsSessionRuntimeHandling
     ) async throws {
-        // 0) 세션 사용자 문서 확정
-        _ = try await ensureUserDocumentID()
+        let checkID = sessionCheckID
+        let uid = try await ensureUserDocumentID()
+        guard checkID == sessionCheckID, canonicalUserID == uid else { throw CancellationError() }
 
         // 1) 참여 방 선 주입
-        let joinedRoomIDs = try await FirebaseRepositoryProvider.shared.chatRoomRepository
-            .fetchJoinedRoomList(userUID: canonicalUserID)
+        let joinedRoomIDs = try await chatRoomRepository
+            .fetchJoinedRoomList(userUID: uid)
             .filter { !$0.room.isClosed }
             .map(\.roomID)
 
         await MainActor.run {
+            guard checkID == self.sessionCheckID, self.canonicalUserID == uid,
+                  self.hasAuthenticatedIdentity else { return }
             joinedRoomsStore.replace(with: joinedRoomIDs)
             joinedRoomsRuntime.replaceJoinedRooms(Set(joinedRoomIDs))
         }

@@ -12,6 +12,7 @@ enum ChatMediaUploadError: Error {
     case invalidUploadContract
     case uploadRetryLimitExceeded
     case uploadIncomplete
+    case confirmationPending
 }
 
 protocol ChatMediaUploadUseCaseProtocol {
@@ -368,7 +369,11 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                     break
                 }
             } catch {
-                // 재실행 복원에서는 파일을 자동 재업로드하지 않고 status만 제한적으로 재확인한다.
+                guard !Task.isCancelled else { return .awaitingConfirmation }
+                // 명시적인 미예약 응답일 때만 같은 uploadID와 clientMutationID로 예약한다.
+                if (error as NSError).userInfo["serverErrorCode"] as? String == "media_reservation_not_found" {
+                    return .resumeUpload
+                }
             }
 
             guard retryIndex < restoreStatusRetryDelays.count else {
@@ -420,6 +425,10 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 retryIndex += 1
                 try await sleep(delay)
                 try Task.checkCancellation()
+            } catch DeviceSessionError.sessionUnavailable {
+                throw ChatMediaUploadError.confirmationPending
+            } catch where ChatMediaTransportFailurePolicy.isTransient(error) {
+                throw ChatMediaUploadError.confirmationPending
             }
         }
         try Task.checkCancellation()
@@ -501,14 +510,17 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
             try Task.checkCancellation()
             // 예약 이후의 로컬/전송 실패는 server slot과 source를 즉시 정리한다.
             // cancel/ready 경합에서 ready가 이기면 실패 버블로 만들지 않고 그대로 수렴한다.
-            if let canceled = try? await sendingRepository.cancelMediaUpload(
+            let canceled = try? await sendingRepository.cancelMediaUpload(
                 roomID: roomID,
                 uploadID: uploadID,
                 clientMutationID: clientMutationID
-            ), canceled.processingStatus == .ready {
-                try Task.checkCancellation()
-                return canceled
+            )
+            try Task.checkCancellation()
+            guard let canceled else {
+                // 게시와 취소 모두 응답을 잃으면 서버가 확정한 결과를 먼저 확인한다.
+                throw ChatMediaUploadError.confirmationPending
             }
+            if canceled.processingStatus == .ready { return canceled }
             throw error
         }
     }

@@ -136,6 +136,11 @@ enum AppCompositionRoot {
             onSessionVerificationNeeded: { uid in
                 await LoginManager.shared.recheckDeviceSession(uid: uid) == .active
             },
+            canSendForSession: { uid in
+                guard DeviceSessionClient.isEnabled else { return true }
+                let login = LoginManager.shared
+                return login.authenticatedUser?.identityKey == uid && login.activeSessionVersion != nil
+            },
             onSessionConnected: { uid in
                 AppCoordinator.activeCoordinator?.resumeInterruptedUploads(uid: uid)
             }

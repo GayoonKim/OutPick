@@ -48,6 +48,27 @@ final class ChatMediaUploadProgressViewTests: XCTestCase {
         XCTAssertTrue(overlay.isHidden)
     }
 
+    func testCancelIsAvailableUntilServerConfirmsPublication() throws {
+        let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let stack = try XCTUnwrap(cell.contentView.subviews.compactMap { $0 as? UIStackView }
+            .first { $0.arrangedSubviews.contains { $0.accessibilityIdentifier == "chat.mediaUpload.delete" } })
+        let cancel = try XCTUnwrap(stack.arrangedSubviews.first { $0.accessibilityIdentifier == "chat.mediaUpload.delete" })
+        for state in [ChatMessageCell.MediaUploadRecoveryState.waiting(30), .uploading(0.3), .processing] {
+            cell.applyMediaUploadRecoveryState(state)
+            XCTAssertFalse(stack.isHidden)
+            XCTAssertFalse(cancel.isHidden)
+            XCTAssertEqual(cancel.accessibilityLabel, "전송 취소")
+        }
+        cell.applyMediaUploadRecoveryState(.confirming)
+        XCTAssertTrue(cancel.isHidden)
+        cell.applyMediaUploadRecoveryState(.preparing)
+        XCTAssertTrue(cancel.isHidden)
+        cell.applyMediaUploadRecoveryState(.failed)
+        XCTAssertEqual(cancel.accessibilityLabel, "실패한 메시지 삭제")
+        cell.prepareForReuse()
+        XCTAssertTrue(cancel.isHidden)
+    }
+
     func testAppearanceAttachment() {
         let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 780, height: 230))
         canvas.backgroundColor = .black

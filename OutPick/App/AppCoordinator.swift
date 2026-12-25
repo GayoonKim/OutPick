@@ -213,6 +213,17 @@ final class AppCoordinator {
             })
             presenter.present(alert, animated: true)
         }
+        LoginManager.shared.onDeviceSessionUnconfirmed = { [weak self] in
+            guard let self, self.localChatSession != nil, self.logoutRouteID == nil else { return }
+            self.needsForegroundRecovery = true
+            self.chatContainer?.pauseMediaForSessionCheck()
+            let generation = self.sceneGeneration
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.sceneGeneration, self.needsForegroundRecovery,
+                      self.network.currentStatus.isOnline else { return }
+                await self.resumeForegroundSession()
+            }
+        }
         LoginManager.shared.onDeviceSessionReplaced = { [weak self] in
             guard let self else { return }
             chatContainer?.invalidateMessageCacheSession()
@@ -909,8 +920,10 @@ final class AppCoordinator {
 
     func resumeInterruptedUploads(uid: String) {
         guard logoutRouteID == nil, window.windowScene?.activationState == .foregroundActive,
+              network.currentStatus.isOnline, !needsForegroundRecovery,
               localChatSession?.accountID == uid,
-              localChatSession?.version == LoginManager.shared.activeSessionVersion else { return }
+              let version = LoginManager.shared.activeSessionVersion,
+              localChatSession?.version == version else { return }
         chatContainer?.resumeMediaAfterSessionCheck()
     }
 

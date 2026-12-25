@@ -10,7 +10,6 @@ extension ChatViewController {
         #endif
         let sender = chatRoomViewModel.currentUserUID
         mediaSessionStopped = false
-        mediaNetworkFailed = false
         mediaSelectionTasks[id] = Task { [weak self] in
             guard let self else { return }
             do {
@@ -50,6 +49,8 @@ extension ChatViewController {
         do {
             let rejected = try await mediaSelectionUseCase.process(selection, onChunk: { [weak self] id, chunk in
                 guard let self, !self.mediaSessionStopped, !Task.isCancelled else { throw CancellationError() }
+                self.mediaStagingIDs.insert(id)
+                defer { self.finishMediaStaging(id) }
                 switch chunk {
                 case .images(let pairs):
                     #if DEBUG
@@ -63,7 +64,8 @@ extension ChatViewController {
                         throw MediaError.failedToConvertImage
                     }
                     await self.stageOutgoingImageOutbox(message: message, pairs: pairs)
-                    if case .uploadImages(_, _, let owned)? = await self.outgoingOutboxUseCase.retryPayload(messageID: id, room: room) {
+                    if case .uploadImages(_, _, let owned)? = await self.outgoingOutboxUseCase.retryPayload(messageID: id, room: room),
+                       self.canContinuePendingMedia(id), !self.mediaSessionStopped, !Task.isCancelled {
                         _ = self.stagePendingImageMessage(room: room, roomID: room.id, messageID: id, pairs: owned)
                     }
                 case .video(let video):
@@ -99,21 +101,26 @@ extension ChatViewController {
         guard !mediaSessionInvalidated else { return }
         await mediaUploadUseCase.registerProcessingBatches(uploadIDs: committedIDs)
         for id in committedIDs {
-            await startPreservedSelectionChunk(id, selectionID: selection.selectionID, room: room)
+            await startPreservedSelectionChunk(id, room: room)
         }
         if !mediaSessionStopped { await restoreMediaSelections(room: room) }
     }
 
-    private func startPreservedSelectionChunk(_ id: String, selectionID: String, room: ChatRoom) async {
+    private func startPreservedSelectionChunk(_ id: String, room: ChatRoom) async {
         guard let payload = await outgoingOutboxUseCase.retryPayload(messageID: id, room: room) else {
             await mediaUploadUseCase.finishImageUploadTurn(uploadID: id)
             return
         }
-        guard !mediaSessionInvalidated else {
+        guard canContinuePendingMedia(id) else {
             await mediaUploadUseCase.finishImageUploadTurn(uploadID: id)
             return
         }
-        let stopped = mediaSessionStopped || mediaFailedSelectionIDs.contains(selectionID) || Task.isCancelled
+        let stopped = mediaSessionStopped || Task.isCancelled
+        if stopped, DeviceSessionClient.isEnabled {
+            suspendedBeforeUpload.insert(id)
+            await mediaUploadUseCase.finishImageUploadTurn(uploadID: id)
+            return
+        }
         switch payload {
         case .uploadImages(_, _, let pairs):
             _ = stagePendingImageMessage(room: room, roomID: room.id, messageID: id, pairs: pairs)
@@ -144,6 +151,7 @@ extension ChatViewController {
     }
 
     func stopMediaSelectionSession(reason: String = #function, markFailed: Bool = true) {
+        mediaSessionGeneration = UUID()
         #if DEBUG
         for id in mediaSelectionTasks.keys {
             print("[MediaQA] event=selection_stop_requested selectionID=\(id) reason=\(reason) uptime=\(ProcessInfo.processInfo.systemUptime)")
@@ -156,7 +164,7 @@ extension ChatViewController {
             })
         }
         mediaSelectionTasks.values.forEach { $0.cancel() }
-        pendingMediaUploadStore.cancelAllTasks()
+        interruptedMediaTasks.append(contentsOf: pendingMediaUploadStore.cancelAllTasks())
         guard !mediaSessionInvalidated, markFailed else { return }
         for id in pendingMediaUploadStore.activeMessageIDs {
             if pendingMediaUploadStore.imageUploadState(for: id) != nil { setPendingImageUploadState(.failed, for: id) }
@@ -164,53 +172,79 @@ extension ChatViewController {
         }
     }
 
-    func failMediaNetworkSession(_ error: Error) async {
-        guard ChatMediaTransportFailurePolicy.isTransient(error) else { return }
-        mediaNetworkFailed = true
-        mediaFailedSelectionIDs.formUnion(mediaSelectionTasks.keys)
-        let affected = pendingMediaUploadStore.activeMessageIDs.filter { !pendingMediaUploadStore.isServerReady($0) }
-        pendingMediaUploadStore.cancelAllTasks()
-        for id in affected {
-            if pendingMediaUploadStore.imageUploadState(for: id) != nil { setPendingImageUploadState(.failed, for: id) }
-            if pendingMediaUploadStore.videoUploadState(for: id) != nil { setPendingVideoUploadState(.failed, for: id) }
-            await outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(messageID: id)
+    @MainActor
+    func deferMediaConfirmation() {
+        guard !mediaSessionStopped, !mediaSessionInvalidated else { return }
+        pauseMediaForSessionCheck()
+        let generation = mediaReconnect.generation
+        let uid = chatRoomViewModel.currentUserUID
+        mediaReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled, self.mediaReconnect.generation == generation,
+                  !self.mediaSessionInvalidated else { return }
+            let status = await LoginManager.shared.recheckDeviceSession(uid: uid)
+            guard !Task.isCancelled, self.mediaReconnect.generation == generation,
+                  !self.mediaSessionInvalidated else { return }
+            self.mediaReconnectTask = nil
+            if status == .active {
+                self.resumeMediaAfterSessionCheck()
+            } else {
+                self.mediaReconnectionFailed()
+            }
         }
-        // 선택 준비 Task는 계속 실행해 남은 사진을 실패 묶음으로 보존한다.
     }
 
     func canRestartMedia(messageID: String, roomID: String) async -> Bool {
-        guard !mediaSessionInvalidated else { return false }
+        let generation = mediaReconnect.generation
+        func current() -> Bool {
+            canSendInRoom && mediaReconnect.generation == generation &&
+                !Task.isCancelled && !mediaDeletingSelectionIDs.contains(messageID) &&
+                stagedMessageForOutbox(messageID: messageID)?.seq == 0
+        }
+        guard current() else { return false }
         let pendingSession = await outgoingOutboxUseCase.mediaSessionPayload(messageID: messageID)
-        guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
+        guard current() else { return false }
         guard let session = pendingSession else { return true }
         do {
             let status = try await mediaUploadUseCase.mediaProcessingStatus(roomID: roomID,
                 uploadID: session.uploadID, clientMutationID: session.clientMutationID)
-            guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
+            guard current() else { return false }
             switch status.processingStatus {
             case .ready, .queued, .processing:
                 resumeStatusMonitoring(roomID: roomID, messageID: messageID, clientMutationID: session.clientMutationID,
                     isVideo: session.kind == "video", snapshot: status)
                 return false
-            case .failed, .canceled, .expired: return true
+            case .failed, .canceled, .expired:
+                await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: status)
+                return true
             case .uploading:
                 let canceled = try await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,
                     uploadID: session.uploadID, clientMutationID: session.clientMutationID)
-                guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
+                guard current() else { return false }
                 if canceled.processingStatus == .ready {
                     resumeStatusMonitoring(roomID: roomID, messageID: messageID, clientMutationID: session.clientMutationID,
                         isVideo: session.kind == "video", snapshot: canceled)
                     return false
                 }
-                return [.canceled, .failed, .expired].contains(canceled.processingStatus)
+                guard [.canceled, .failed, .expired].contains(canceled.processingStatus) else { return false }
+                await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: canceled)
+                return true
             }
         } catch {
-            guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
+            guard current() else { return false }
             guard (error as NSError).userInfo["serverErrorCode"] as? String == "media_reservation_not_found" else { return false }
             // 없음 응답만으로 새 identity를 만들지 않는다. 늦은 예약을 cancel로 차단한다.
             guard let canceled = try? await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,
                 uploadID: session.uploadID, clientMutationID: session.clientMutationID) else { return false }
-            return [.canceled, .failed, .expired].contains(canceled.processingStatus)
+            guard current() else { return false }
+            if canceled.processingStatus == .ready {
+                await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: canceled)
+                await restorePublishedMedia(roomID: roomID, messageID: messageID)
+                return false
+            }
+            guard [.canceled, .failed, .expired].contains(canceled.processingStatus) else { return false }
+            await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: canceled)
+            return true
         }
     }
 
@@ -235,24 +269,50 @@ extension ChatViewController {
         }
     }
 
-    func restoreMediaSession(room: ChatRoom) async {
+    @discardableResult
+    func restoreMediaSession(room: ChatRoom) async -> [ChatOutgoingOutboxRecord] {
         await restoreMediaSelections(room: room)
         // 화면 이탈 전에 ready까지 확인했지만 공개 메시지 조회만 실패한 항목을 복구한다.
         let records = await outgoingOutboxUseCase.pendingMediaRecords(roomID: room.id)
         for record in records where record.processingStatus == "ready" {
-            guard !mediaSessionStopped else { return }
-            if let message = try? await mediaUploadUseCase.confirmedMessage(roomID: room.id, messageID: record.messageID) {
-                guard !mediaSessionInvalidated else { return }
-                await handleIncomingMessage(message)
-            }
+            guard !mediaSessionStopped, !Task.isCancelled else { return [] }
+            await restorePublishedMedia(roomID: room.id, messageID: record.messageID)
         }
+        return records
+    }
+
+    @MainActor
+    func restorePublishedMedia(roomID: String, messageID: String) async {
+        guard !mediaSessionInvalidated, !mediaSessionStopped, !Task.isCancelled else { return }
+        let generation = mediaSessionGeneration
+        pendingMediaUploadStore.markServerReady(for: messageID)
+        reconfigureMessageItem(messageID: messageID)
+        let message: ChatMessage?
+        do {
+            message = try await mediaUploadUseCase.confirmedMessage(roomID: roomID, messageID: messageID)
+        } catch {
+            guard !Task.isCancelled, generation == mediaSessionGeneration else { return }
+            deferMediaConfirmation()
+            return
+        }
+        guard !mediaSessionInvalidated, !mediaSessionStopped, !Task.isCancelled,
+              generation == mediaSessionGeneration else { return }
+        guard let message else {
+            // 서버가 숨김 또는 부재를 확인한 항목은 다시 전송하거나 공개하지 않는다.
+            await outgoingOutboxUseCase.discardLocalDraft(roomID: roomID, messageID: messageID)
+            guard !mediaSessionInvalidated, !Task.isCancelled, generation == mediaSessionGeneration,
+                  (stagedMessageForOutbox(messageID: messageID)?.seq ?? 0) <= 0 else { return }
+            pendingMediaUploadStore.completeImageUpload(for: messageID)
+            pendingMediaUploadStore.completeVideoUpload(for: messageID)
+            removeMessageFromWindow(messageID: messageID)
+            return
+        }
+        await handleIncomingMessage(message)
     }
 
     func retryMediaSelection(_ selection: ChatMediaSelection, room: ChatRoom) {
         guard canSendInRoom, mediaSelectionTasks[selection.selectionID] == nil else { return }
         mediaSessionStopped = false
-        mediaNetworkFailed = false
-        mediaFailedSelectionIDs.remove(selection.selectionID)
         mediaSelectionTasks[selection.selectionID] = Task { [weak self] in
             guard let self else { return }
             do {

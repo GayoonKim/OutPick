@@ -45,7 +45,7 @@ final class LoginManager {
     private var replacementWatchID: UUID?
     private var watchRecoveryTask: Task<Void, Never>?
     private var watchRetryDelay = 1
-    private var sessionCheckID = UUID()
+    private(set) var sessionCheckID = UUID()
     @MainActor private var sessionCheckTask: Task<DeviceSessionClient.Status, Never>?
     @MainActor private var checkingSessionID: UUID?
     @MainActor private(set) var activeSessionVersion: Int?
@@ -55,6 +55,7 @@ final class LoginManager {
     /// - 참고: AppCoordinator에서 주입합니다.
     var onForceLogout: (() -> Void)?
     var onDeviceSessionReplaced: (@MainActor () -> Void)?
+    var onDeviceSessionUnconfirmed: (@MainActor () -> Void)?
     var onNewDeviceLogin: (@MainActor (Int) -> Void)?
     var deviceSessions: DeviceSessionClient? { authRepository.deviceSessions }
 
@@ -255,6 +256,8 @@ final class LoginManager {
             let resolved = try await userProfileRepository.resolveOrCreateUserDocumentID(
                 authenticatedUser: authenticatedUser
             )
+            guard self.authenticatedUser?.identityKey == authenticatedUser.identityKey,
+                  self.authUserKey == canonicalUserDocumentID else { throw CancellationError() }
             setUserDocumentID(resolved)
             hasResolvedUserDocumentID = true
             return resolved
@@ -395,6 +398,10 @@ final class LoginManager {
     @MainActor
     private func recoverSessionWatch(uid: String, watchID: UUID) {
         guard watchRecoveryTask == nil else { return }
+        if activeSessionVersion != nil {
+            activeSessionVersion = nil
+            onDeviceSessionUnconfirmed?()
+        }
         watchRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while !Task.isCancelled, self.replacementWatchID == watchID {
@@ -480,7 +487,9 @@ final class LoginManager {
             return .ended
         }
         guard let version = state?.version, version > 0 else {
+            let wasActive = activeSessionVersion != nil
             activeSessionVersion = nil
+            if wasActive { onDeviceSessionUnconfirmed?() }
             return state?.status == .deletionPending ? .deletionPending : .unavailable
         }
         activeSessionVersion = version

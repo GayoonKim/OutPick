@@ -67,7 +67,7 @@ struct ChatMediaReconnectState {
     }
 
     mutating func failed(_ id: UUID) {
-        guard generation == id, phase == .checking else { return }
+        guard generation == id, phase == .checking || phase == .ready else { return }
         phase = .unavailable
     }
 

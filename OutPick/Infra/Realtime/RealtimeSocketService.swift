@@ -652,6 +652,7 @@ actor RealtimeSocketService {
     private var messageIngressTask: Task<Void, Never>?
     private var identity: SocketSessionIdentity?
     private var socketGeneration: UInt64 = 0
+    private var sessionConnectedTask: Task<Void, Never>?
 
     private var clientPolicy = ReconnectPolicy(maxAttempts: 5, baseDelay: 0.5, maxDelay: 8.0, jitter: 0.3)
     private var serverPolicy: ReconnectPolicy?
@@ -677,6 +678,7 @@ actor RealtimeSocketService {
     private let reconnectIdentityRefresher: @Sendable (SocketSessionIdentity) async throws -> SocketSessionIdentity
     private let onSessionReplaced: @Sendable (String, String) async -> Void
     private let onSessionVerificationNeeded: @Sendable (String) async -> Bool
+    private let canSendForSession: @MainActor @Sendable (String) -> Bool
     private let onSessionConnected: @MainActor @Sendable (String) -> Void
     private struct RoomClosedObserver {
         let roomID: String
@@ -717,6 +719,7 @@ actor RealtimeSocketService {
         },
         onSessionReplaced: @escaping @Sendable (String, String) async -> Void = { _, _ in },
         onSessionVerificationNeeded: @escaping @Sendable (String) async -> Bool = { _ in true },
+        canSendForSession: @escaping @MainActor @Sendable (String) -> Bool = { _ in true },
         onSessionConnected: @escaping @MainActor @Sendable (String) -> Void = { _ in }
     ) {
         self.gapRecoveryLoader = gapRecoveryLoader
@@ -725,6 +728,7 @@ actor RealtimeSocketService {
         self.reconnectIdentityRefresher = reconnectIdentityRefresher
         self.onSessionReplaced = onSessionReplaced
         self.onSessionVerificationNeeded = onSessionVerificationNeeded
+        self.canSendForSession = canSendForSession
         self.onSessionConnected = onSessionConnected
         startPathMonitor()
     }
@@ -771,6 +775,7 @@ actor RealtimeSocketService {
     }
 
     func disconnect() {
+        sessionConnectedTask?.cancel()
         allowReconnect = false
         reconnectState.cancelReconnect()
         invalidateRoomJoinState(
@@ -784,6 +789,7 @@ actor RealtimeSocketService {
     }
 
     func suspendForBackground() async {
+        sessionConnectedTask?.cancel()
         allowReconnect = false
         reconnectState.cancelReconnect()
         failConnectWaiters(with: SocketError.connectionFailed(["background disconnect"]))
@@ -1038,6 +1044,7 @@ actor RealtimeSocketService {
         _ message: ChatMessage,
         ackTimeout: Double = 5.0
     ) async throws -> ChatMessageSendReceipt {
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -1232,6 +1239,7 @@ actor RealtimeSocketService {
         guard !attachments.isEmpty else {
             throw makeSocketError(code: -2, message: "이미지 attachment가 비어 있습니다.")
         }
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -1300,6 +1308,7 @@ actor RealtimeSocketService {
         senderAvatarPath: String? = nil,
         ackTimeout: Double = 5.0
     ) async throws -> ChatMessageSendReceipt {
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -1371,6 +1380,7 @@ actor RealtimeSocketService {
         let trimmedMessageID = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedMessageID.isEmpty else { throw LookbookChatShareError.server("invalid_message_id") }
         guard sharedContent.isValid else { throw LookbookChatShareError.invalidSharedContent }
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else { throw LookbookChatShareError.socketDisconnected }
 
         let now = Date()
@@ -1543,6 +1553,7 @@ actor RealtimeSocketService {
         cancelReconnectState: Bool = true
     ) {
         let didChangeUser = identity.map { $0.uid != newIdentity.uid } ?? false
+        sessionConnectedTask?.cancel()
         socketGeneration &+= 1
         if cancelReconnectState {
             reconnectState.cancelReconnect()
@@ -1716,7 +1727,11 @@ actor RealtimeSocketService {
 
         resumeConnectWaiters()
         if let uid = identity?.uid {
-            Task { @MainActor [onSessionConnected] in onSessionConnected(uid) }
+            sessionConnectedTask?.cancel()
+            sessionConnectedTask = Task { @MainActor [onSessionConnected] in
+                guard !Task.isCancelled else { return }
+                onSessionConnected(uid)
+            }
         }
     }
 
@@ -1748,6 +1763,7 @@ actor RealtimeSocketService {
 
     private func handleSocketDisconnect(_ data: [Any], generation: UInt64) async {
         guard generation == socketGeneration else { return }
+        sessionConnectedTask?.cancel()
         print("소켓 디스커넥트:", data)
         await suspendVisibleStrictSession()
         pendingRooms.formUnion(joinedRooms)
@@ -2164,12 +2180,21 @@ actor RealtimeSocketService {
         }
     }
 
+    private func requireConfirmedSession() async throws {
+        let generation = socketGeneration
+        guard let uid = identity?.uid, await canSendForSession(uid),
+              generation == socketGeneration, !Task.isCancelled else {
+            throw DeviceSessionError.sessionUnavailable
+        }
+    }
+
     private func emitAck(
         event: String,
         _ body: [String: Any],
         timeout: Double,
         failureMessage: String
     ) async throws {
+        try await requireConfirmedSession()
         guard let socket else {
             throw makeSocketError(code: -1, message: "소켓을 초기화하지 못했습니다.")
         }
@@ -2196,6 +2221,7 @@ actor RealtimeSocketService {
         timeout: Double,
         failureMessage: String
     ) async throws -> [String: Any] {
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw Self.makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }

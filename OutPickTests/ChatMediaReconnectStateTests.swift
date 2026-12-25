@@ -66,6 +66,17 @@ final class ChatMediaReconnectStateTests: XCTestCase {
         XCTAssertEqual(state.phase, .ready)
     }
 
+    func testForegroundVerificationFailureBlocksNewSelectionUntilConfirmed() {
+        var state = ChatMediaReconnectState()
+        state.requireConfirmationForCachedMedia()
+        state.failed(state.generation)
+        XCTAssertEqual(state.phase, .unavailable)
+        XCTAssertTrue(state.deferSelection(target))
+        state.begin()
+        XCTAssertEqual(state.finish(state.generation), target)
+        XCTAssertEqual(state.phase, .ready)
+    }
+
     func testUnavailableCheckKeepsSelectionAndIgnoresLateResult() {
         var state = ChatMediaReconnectState()
         state.begin()

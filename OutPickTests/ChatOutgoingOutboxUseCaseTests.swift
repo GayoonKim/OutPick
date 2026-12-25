@@ -251,6 +251,22 @@ struct ChatOutgoingOutboxUseCaseTests {
         #expect(pairs.count == 1)
     }
 
+    @Test func reservationAttemptRestoresByOriginalIdentityButFailureRequiresManualRetry() async throws {
+        let persistence = ChatOutgoingOutboxPersistenceFake()
+        let useCase = makeUseCase(persistence: persistence)
+        let message = makeMessage(id: "interrupted")
+        await useCase.stageImageMessage(message, pairs: [try makeProcessedImage()])
+        await useCase.markMediaAttempt(messageID: message.ID, clientMutationID: "mutation", kind: "images")
+        let restored = try #require(await persistence.record(messageID: message.ID))
+        #expect(!restored.requiresManualMediaRetryAfterRestore)
+        let session = try #require(await useCase.mediaSessionPayload(messageID: message.ID))
+        #expect(session.uploadID == message.ID)
+        #expect(session.clientMutationID == "mutation")
+        await useCase.markMediaRestoreRequiresManualRetry(messageID: message.ID)
+        let failed = try #require(await persistence.record(messageID: message.ID))
+        #expect(failed.requiresManualMediaRetryAfterRestore)
+    }
+
     private func makeUseCase(
         persistence: ChatOutgoingOutboxPersistenceFake,
         now: Date = Date(timeIntervalSince1970: 123),

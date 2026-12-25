@@ -84,9 +84,13 @@ final class GRDBChatOutgoingOutboxStore: ChatOutgoingOutboxPersisting {
             // Socket 확정 뒤 늦은 status/error 저장이 outbox를 되살리지 못하게 한다.
             guard try Int.fetchOne(db, sql: "SELECT 1 FROM chatMessage WHERE roomID = ? AND id = ? AND seq > 0",
                 arguments: [record.roomID, record.messageID]) == nil else { return }
-            if let existing = try Row.fetchOne(db, sql: "SELECT processingStatus FROM chatOutgoingOutbox WHERE messageID = ?",
-                arguments: [record.messageID]), existing["processingStatus"] as String? == "ready",
-               record.processingStatus != "ready" || record.stage == .failed { return }
+            if let existing = try Row.fetchOne(db, sql: "SELECT processingStatus, lastError FROM chatOutgoingOutbox WHERE messageID = ?",
+                arguments: [record.messageID]) {
+                if existing["processingStatus"] as String? == "ready",
+                   record.processingStatus != "ready" || record.stage == .failed { return }
+                if existing["lastError"] as String? == "media_cleanup_pending",
+                   record.lastError != "media_cleanup_pending", record.processingStatus != "ready" { return }
+            }
             try db.execute(sql: """
                 INSERT OR REPLACE INTO chatOutgoingOutbox
                 (messageID, roomID, kind, stage, createdAt, updatedAt, localPayloadJSON, uploadedPayloadJSON, lastError,

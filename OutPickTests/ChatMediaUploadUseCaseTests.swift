@@ -515,6 +515,114 @@ struct ChatMediaUploadUseCaseTests {
         try? FileManager.default.removeItem(at: pair.originalFileURL)
     }
 
+    @Test func persistedCancelSurvivesRestartAndLateReservation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try TemporaryAppDatabase.make()
+        let store = GRDBChatOutgoingOutboxStore(database: database)
+        let messages = GRDBChatMessageStore(database: database)
+        let sender = ChatMediaMessageSendingRepositorySpy()
+        func makeOutbox() -> ChatOutgoingOutboxUseCase {
+            ChatOutgoingOutboxUseCase(
+                outboxPersistence: store, messagePersistence: messages,
+                imageStorageRepository: FirebaseImageStorageRepositoryFake(),
+                videoStorageRepository: FirebaseVideoStorageRepositoryFake(),
+                mediaSendingRepository: sender, outboxRootProvider: { root }
+            )
+        }
+        let outbox = makeOutbox()
+        let pair = try makeProcessedImage()
+        defer { try? FileManager.default.removeItem(at: pair.originalFileURL) }
+        for id in ["waiting", "reserved"] {
+            await outbox.stageImageMessage(GRDBTestFixtures.message(id: id, seq: 0), pairs: [pair])
+            if id == "reserved" {
+                await outbox.markMediaAttempt(messageID: id, clientMutationID: "mutation", kind: "images")
+            }
+            let stale = try #require(await store.fetchOutgoingOutboxRecord(messageID: id))
+            try await outbox.recordMediaCancellation(messageID: id)
+            try await store.saveOutgoingOutboxRecord(stale)
+            let pending = try #require(await store.fetchOutgoingOutboxRecord(messageID: id))
+            #expect(pending.lastError == "media_cleanup_pending")
+        }
+        sender.cancelResult = makeProcessingSnapshot(status: .canceled)
+        let restored = await makeOutbox().pendingMediaRecords(roomID: "room-1")
+        #expect(restored.isEmpty)
+        #expect(sender.cancelCallCount == 1)
+        for id in ["waiting", "reserved"] {
+            #expect(try await store.fetchOutgoingOutboxRecord(messageID: id) == nil)
+            #expect(try await messages.fetchMessage(id: id, inRoom: "room-1") == nil)
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("room-1/" + id).path))
+        }
+    }
+
+    @Test func cancelKeepsPublishedIdentityAndOtherPendingUploads() async throws {
+        let database = try TemporaryAppDatabase.make()
+        let store = GRDBChatOutgoingOutboxStore(database: database)
+        let sender = ChatMediaMessageSendingRepositorySpy()
+        let useCase = ChatOutgoingOutboxUseCase(
+            outboxPersistence: store, messagePersistence: GRDBChatMessageStore(database: database),
+            imageStorageRepository: FirebaseImageStorageRepositoryFake(),
+            videoStorageRepository: FirebaseVideoStorageRepositoryFake(),
+            mediaSendingRepository: sender, outboxRootProvider: { nil }
+        )
+        for id in ["upload-restore", "other"] {
+            try await store.saveOutgoingOutboxRecord(ChatOutgoingOutboxRecord(
+                messageID: id, roomID: "room-1", kind: .images, stage: .needsUpload,
+                createdAt: Date(), updatedAt: Date(), localPayloadJSON: "{}", uploadedPayloadJSON: nil, lastError: nil
+            ))
+            await useCase.markMediaAttempt(messageID: id, clientMutationID: "mutation", kind: "images")
+        }
+        let message = GRDBTestFixtures.message(id: "upload-restore", seq: 0)
+        sender.cancelResult = makeProcessingSnapshot(status: .ready)
+        let published = await useCase.deleteLocalFailedMessage(message)
+        #expect(published)
+        let records = await useCase.pendingMediaRecords(roomID: "room-1")
+        #expect(sender.cancelCallCount == 1)
+        #expect(records.first { $0.messageID == message.ID }?.processingStatus == "ready")
+        #expect(records.first { $0.messageID == "other" }?.stage == .needsUpload)
+        #expect(records.count == 2)
+    }
+
+    @Test func missingReservationCanResumeButUnknownStatusCannot() async {
+        let repository = ChatMediaMessageSendingRepositorySpy()
+        repository.statusOutcomes = [.failure(NSError(domain: "Socket", code: -1,
+            userInfo: ["serverErrorCode": "media_reservation_not_found"]))]
+        let useCase = makeUseCase(sendingRepository: repository)
+        let result = await useCase.reconcileRestoredMediaProcessing(
+            roomID: "room-1", uploadID: "upload-restore", clientMutationID: "mutation-restore"
+        )
+        #expect(result == .resumeUpload)
+        #expect(repository.statusCallCount == 1)
+        #expect(repository.cancelCallCount == 0)
+    }
+
+    @Test func lostFinalizeAndCancelResponsesKeepPublicationUnconfirmed() async throws {
+        let repository = ChatMediaMessageSendingRepositorySpy()
+        let pair = try makeProcessedImage()
+        defer { try? FileManager.default.removeItem(at: pair.originalFileURL) }
+        repository.reserveResult = ChatMediaUploadReservation(
+            uploadID: "upload-restore", clientMutationID: "mutation-restore",
+            processingStatus: .uploading, targets: [], expiresAt: Date().addingTimeInterval(60)
+        )
+        repository.finalizeError = URLError(.timedOut)
+        repository.statusOutcomes = [.success(makeProcessingSnapshot(status: .ready))]
+        let useCase = makeUseCase(sendingRepository: repository)
+        do {
+            _ = try await useCase.enqueueImageProcessing(pairs: [pair], roomID: "room-1",
+                uploadID: "upload-restore", clientMutationID: "mutation-restore",
+                onReservation: { _ in }, onProgress: { _ in })
+            Issue.record("응답을 받기 전에는 게시 확정으로 처리할 수 없습니다.")
+        } catch ChatMediaUploadError.confirmationPending {
+            #expect(repository.finalizeCallCount == 3)
+            #expect(repository.cancelCallCount == 1)
+        }
+        let result = await useCase.reconcileRestoredMediaProcessing(
+            roomID: "room-1", uploadID: "upload-restore", clientMutationID: "mutation-restore"
+        )
+        #expect(result == .resume(makeProcessingSnapshot(status: .ready)))
+        #expect(repository.reserveCalls.count == 1)
+    }
+
     @Test func restoredUploadingSessionResumesWhenServerAdvancesWithoutReupload() async {
         let sendingRepository = ChatMediaMessageSendingRepositorySpy()
         let uploader = ChatMediaForegroundUploaderFake()
