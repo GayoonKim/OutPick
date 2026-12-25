@@ -165,9 +165,13 @@ actor ChatOriginalFileStore {
     }
 
     func removeAll() {
-        generation.advance()
         for flight in flights.values { removedResources.insert(resourceID(flight.key)) }
         for key in entries.keys { removedResources.insert(resourceID(key)) }
+        clearAccountCache()
+    }
+
+    func clearAccountCache() {
+        generation.advance()
         invalidate { _ in true }
     }
 

@@ -2781,6 +2781,15 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     }
 
     @MainActor
+    func resumeMediaAfterSessionCheck() {
+        guard !mediaSessionInvalidated, let room, viewIfLoaded?.window != nil, !isParticipantPreviewMode else { return }
+        chatRoomViewModel.handleRoomWillAppear()
+        mediaSessionStopped = false
+        restoreMediaOutboxIfNeeded(room: room)
+        Task { [weak self] in await self?.restoreMediaSession(room: room) }
+    }
+
+    @MainActor
     private func restoreMediaOutboxIfNeeded(room: ChatRoom) {
         guard !mediaSessionInvalidated, !didRestoreMediaOutbox, isParticipantPreviewMode == false else { return }
         didRestoreMediaOutbox = true
@@ -2847,7 +2856,9 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                     }
                 case .awaitingConfirmation:
                     self.didRestoreMediaOutbox = false
-                    return
+                    self.pendingMediaUploadStore.completeImageUpload(for: record.messageID)
+                    self.pendingMediaUploadStore.completeVideoUpload(for: record.messageID)
+                    continue
                 case .manualRetry:
                     await self.outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(
                         messageID: record.messageID
@@ -4153,7 +4164,8 @@ extension ChatViewController {
                         if let self, self.mediaViewportActive { self.mediaViewport.resume(); self.scheduleMediaViewportUpdate() }
                         self?.scheduleMediaExpiryTimer()
                         self?.refreshRoomAccessIfNeeded(force: true)
-                        if let self, self.mediaSessionStopped, !self.mediaSessionInvalidated, self.viewIfLoaded?.window != nil {
+                        if !DeviceSessionClient.isEnabled, let self, self.mediaSessionStopped,
+                           !self.mediaSessionInvalidated, self.viewIfLoaded?.window != nil {
                             self.mediaSessionStopped = false
                             if let room = self.room { await self.restoreMediaSession(room: room) }
                         }
@@ -4164,6 +4176,11 @@ extension ChatViewController {
                         Task { @MainActor [weak self] in
                             self?.mediaViewport.suspend()
                             self?.stopMediaSelectionSession(reason: "app_background")
+                            if DeviceSessionClient.isEnabled {
+                                self?.mediaRestoreTask?.cancel()
+                                self?.didRestoreMediaOutbox = false
+                                self?.pendingMediaUploadStore.removeAll()
+                            }
                         }
                     }
                 }

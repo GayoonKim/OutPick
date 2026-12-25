@@ -17,6 +17,12 @@ final class ChatContainer {
         chatControllers.add(controller)
     }
 
+    func resumeMediaAfterSessionCheck() {
+        for controller in chatControllers.allObjects {
+            controller.resumeMediaAfterSessionCheck()
+        }
+    }
+
     func invalidateMessageCacheSession() {
         for controller in chatControllers.allObjects {
             controller.invalidateMediaSession()
@@ -87,6 +93,7 @@ final class ChatContainer {
         joinedRoomsStore: JoinedRoomsSessionStoring,
         joinedRoomsRuntime: JoinedRoomsSessionRuntimeHandling,
         currentUserProvider: CurrentUserProviding,
+        networkStatusProvider: NetworkStatusProviding = NWPathNetworkStatusProvider(),
         realtimeSocketService: RealtimeSocketService,
         avatarImageManager: AvatarImageManaging,
         featureGate: any AppFeatureGateChecking,
@@ -164,7 +171,8 @@ final class ChatContainer {
             searchVisibility: userBlockVisibilityStore as? any UserBlockVisibilityObserving,
             searchDeletionFence: searchDeletionFence,
             cacheSession: messageCacheSession,
-            currentAccountID: { currentUserProvider.canonicalUserID }
+            currentAccountID: { currentUserProvider.canonicalUserID },
+            networkStatusProvider: networkStatusProvider
         )
         self.managers = managers
         self.avatarImageManager = avatarImageManager

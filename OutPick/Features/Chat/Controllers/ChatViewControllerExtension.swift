@@ -246,7 +246,10 @@ extension ChatViewController {
                     }
                 }
             )
-            guard !mediaSessionInvalidated else { return }
+            guard !mediaSessionInvalidated, !Task.isCancelled else {
+                await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
+                return
+            }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
             await monitorMediaProcessing(
                 roomID: roomID,
@@ -260,7 +263,12 @@ extension ChatViewController {
                 await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
             }
         } catch {
-            guard !mediaSessionInvalidated, !Task.isCancelled else { return }
+            guard !mediaSessionInvalidated, !Task.isCancelled else {
+                if !(error is CancellationError) {
+                    await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
+                }
+                return
+            }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }

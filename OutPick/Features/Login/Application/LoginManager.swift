@@ -392,6 +392,12 @@ final class LoginManager {
         guard authenticatedUser?.identityKey == uid else { return .unavailable }
         let checkID = sessionCheckID
         let state = try? await sessions.sessionState()
+        if state == nil, let user = Auth.auth().currentUser, user.uid == uid,
+           let token = try? await user.getIDTokenResult(), token.claims["outpickDeviceSession"] == nil,
+           checkID == sessionCheckID, Auth.auth().currentUser === user {
+            handleConfirmedDeviceReplacement()
+            return .ended
+        }
         guard checkID == sessionCheckID, authenticatedUser?.identityKey == uid else {
             return .unavailable
         }

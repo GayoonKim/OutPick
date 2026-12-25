@@ -62,6 +62,7 @@ final class RoomEditUseCase: RoomEditUseCaseProtocol {
         }
 
         let previousImagePaths = existingImagePaths(in: room)
+        let writerVersion = try await LoginManager.shared.writingSessionVersion()
         var updatedRoom = room
         updatedRoom.roomName = roomName
         updatedRoom.roomDescription = roomDescription
@@ -69,7 +70,7 @@ final class RoomEditUseCase: RoomEditUseCaseProtocol {
         if isImageRemoved {
             updatedRoom.thumbPath = nil
             updatedRoom.originalPath = nil
-            updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: true)
+            updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: true, writerVersion: writerVersion)
 
             await cleanupCache(for: previousImagePaths)
             cleanupStorage(for: previousImagePaths)
@@ -79,7 +80,7 @@ final class RoomEditUseCase: RoomEditUseCaseProtocol {
             updatedRoom.originalPath = uploadedImage.originalPath
 
             do {
-                updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: true)
+                updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: true, writerVersion: writerVersion)
             } catch {
                 cleanupStorage(for: [uploadedImage.thumbPath, uploadedImage.originalPath])
                 await cleanupCache(for: [uploadedImage.thumbPath])
@@ -91,7 +92,7 @@ final class RoomEditUseCase: RoomEditUseCaseProtocol {
             cleanupStorage(for: previousImagePaths.filter { $0 != uploadedImage.thumbPath && $0 != uploadedImage.originalPath })
             cleanupTemporaryFileIfNeeded(for: imagePair)
         } else {
-            updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: false)
+            updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: false, writerVersion: writerVersion)
         }
 
         return updatedRoom

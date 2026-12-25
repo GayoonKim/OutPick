@@ -312,6 +312,9 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 onProgress: onProgress
             )
             return result
+        } catch is CancellationError {
+            await finishVideoUploadTurn(uploadID: uploadID)
+            throw CancellationError()
         } catch {
             throw error
         }

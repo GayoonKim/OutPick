@@ -30,6 +30,10 @@ final class AppCoordinator {
     private let appSessionRuntime: AppSessionRuntime
     private var logoutRouteID: UUID?
     private var logoutReconnect: AnyCancellable?
+    private weak var logoutRetryAlert: UIAlertController?
+    private let network = NWPathNetworkStatusProvider()
+    private var reconnectObserver: AnyCancellable?
+    private var needsForegroundRecovery = false
     private let chatPersistence: ChatPersistenceProvider
     private var localChatSession: ChatLocalSession?
     private let rolloutDecisionUseCase: LoadAppRolloutDecisionUseCase
@@ -123,6 +127,14 @@ final class AppCoordinator {
         self.userBlockRepository = userBlockRepository
         self.window.backgroundColor = OutPickTheme.ColorToken.backgroundBase
         Self.activeCoordinator = self
+        network.startMonitoring()
+        reconnectObserver = network.statusPublisher.map(\.isOnline).removeDuplicates()
+            .filter { $0 }.sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.needsForegroundRecovery, self.logoutRouteID == nil else { return }
+                    await self.resumeForegroundSession()
+                }
+            }
     }
 
     @MainActor
@@ -191,7 +203,16 @@ final class AppCoordinator {
             presenter.present(alert, animated: true)
         }
         LoginManager.shared.onDeviceSessionReplaced = { [weak self] in
-            self?.chatContainer?.invalidateMessageCacheSession()
+            guard let self else { return }
+            chatContainer?.invalidateMessageCacheSession()
+            if localChatSession == nil {
+                let account = LoginManager.shared.canonicalUserID
+                let previous = sessionResetTask
+                sessionResetTask = Task { [weak self] in
+                    await previous?.value
+                    try? await self?.chatPersistence.outboxStore.endStoredSession(accountID: account)
+                }
+            }
         }
         // 강제 로그아웃 이벤트는 콜백으로 수신해 루트 라우팅을 변경
         LoginManager.shared.onForceLogout = { [weak self] in
@@ -330,18 +351,18 @@ final class AppCoordinator {
     @MainActor
     func requestLogout() {
         guard logoutRouteID == nil else { return }
-        let network = ensureChatContainer().makeNetworkStatusProvider()
         guard network.currentStatus.isOnline else {
             showLogoutFailure()
             return
         }
+        installForceLogoutHandler()
         guard let sessions = LoginManager.shared.deviceSessions else {
             LoginManager.shared.logout()
             return
         }
         let routeID = authenticatedRouteID
         logoutRouteID = routeID
-        window.isUserInteractionEnabled = false
+        window.rootViewController?.view.isUserInteractionEnabled = false
         Task { [weak self] in
             guard let self else { return }
             await appSessionRuntime.handleSceneDidEnterBackground()
@@ -353,7 +374,7 @@ final class AppCoordinator {
                     .dropFirst().filter { $0 }.sink { [weak self] _ in
                         Task { @MainActor in await self?.resolvePendingLogout() }
                     }
-                showLogoutFailure()
+                showPendingLogoutRetry()
             } else {
                 await finishLogout(status)
             }
@@ -363,14 +384,20 @@ final class AppCoordinator {
     private func resolvePendingLogout() async {
         guard let routeID = logoutRouteID, routeID == authenticatedRouteID, logoutReconnect != nil else { return }
         let status = await LoginManager.shared.recheckDeviceSession(uid: LoginManager.shared.canonicalUserID)
-        guard routeID == authenticatedRouteID, status != .unavailable else { return }
+        guard routeID == authenticatedRouteID else { return }
+        if status == .unavailable {
+            showPendingLogoutRetry()
+            return
+        }
         await finishLogout(status)
     }
 
     private func finishLogout(_ status: DeviceSessionClient.Status) async {
         logoutReconnect = nil
         logoutRouteID = nil
-        window.isUserInteractionEnabled = true
+        window.rootViewController?.view.isUserInteractionEnabled = true
+        logoutRetryAlert?.dismiss(animated: false)
+        logoutRetryAlert = nil
         if status == .ended {
             if LoginManager.shared.hasAuthenticatedIdentity { LoginManager.shared.logout() }
             return
@@ -384,6 +411,19 @@ final class AppCoordinator {
         guard let presenter = AlertManager.topViewController(base: window.rootViewController) else { return }
         AlertManager.showAlertNoHandler(title: "로그아웃 실패",
             message: "로그아웃하지 못했어요. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.", viewController: presenter)
+    }
+
+    private func showPendingLogoutRetry() {
+        guard let presenter = AlertManager.topViewController(base: window.rootViewController),
+              presenter !== logoutRetryAlert else { return }
+        let alert = UIAlertController(title: "로그아웃 상태 확인",
+            message: "인터넷 연결을 확인한 뒤 다시 시도해 주세요.", preferredStyle: .alert)
+        logoutRetryAlert = alert
+        alert.addAction(UIAlertAction(title: "다시 시도", style: .default) { [weak self] _ in
+            self?.logoutRetryAlert = nil
+            Task { @MainActor in await self?.resolvePendingLogout() }
+        })
+        presenter.present(alert, animated: true)
     }
 
     @MainActor
@@ -401,7 +441,8 @@ final class AppCoordinator {
     private func showLogin(windowScene: UIWindowScene) {
         logoutRouteID = nil
         logoutReconnect = nil
-        window.isUserInteractionEnabled = true
+        window.rootViewController?.view.isUserInteractionEnabled = true
+        needsForegroundRecovery = false
         authenticatedRouteID = UUID()
         self.joinedRoomsStore.clear()
         self.appSessionRuntime.clearJoinedRooms()
@@ -574,6 +615,7 @@ final class AppCoordinator {
     @MainActor
     private func showModerationNotice(_ state: CurrentUserModerationState) {
         clearAuthenticatedRuntimeForDeletionPending()
+        installForceLogoutHandler()
         let navigationController = UINavigationController()
         let notice = ModerationNoticeViewController(
             state: state,
@@ -757,6 +799,7 @@ final class AppCoordinator {
             joinedRoomsStore: joinedRoomsStore,
             joinedRoomsRuntime: appSessionRuntime,
             currentUserProvider: currentUserProvider,
+            networkStatusProvider: network,
             realtimeSocketService: realtimeSocketService,
             avatarImageManager: avatarImageManager,
             featureGate: appFeatureGateStore,
@@ -803,7 +846,19 @@ final class AppCoordinator {
             await resolvePendingLogout()
             return
         }
-        await appSessionRuntime.handleSceneDidBecomeActive()
+        await resumeForegroundSession()
+    }
+
+    private func resumeForegroundSession() async {
+        let routeID = authenticatedRouteID
+        needsForegroundRecovery = false
+        let resumed = await appSessionRuntime.handleSceneDidBecomeActive()
+        guard routeID == authenticatedRouteID, logoutRouteID == nil else { return }
+        guard resumed else {
+            needsForegroundRecovery = true
+            return
+        }
+        chatContainer?.resumeMediaAfterSessionCheck()
         consumePendingNotificationRouteIfPossible()
     }
 
@@ -841,6 +896,7 @@ final class AppCoordinator {
 
     @MainActor
     func handleSceneDidEnterBackground() async {
+        needsForegroundRecovery = false
         await appSessionRuntime.handleSceneDidEnterBackground()
     }
 

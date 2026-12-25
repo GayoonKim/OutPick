@@ -624,6 +624,27 @@ struct ChatMediaUploadUseCaseTests {
         #expect(repository.reserveCalls.map(\.uploadID) == ["first", "second", "third", "retry"])
     }
 
+    @Test func cancelledVideoReleasesSharedTurn() async throws {
+        let turns = ChatMediaUploadTurnQueue()
+        let useCase = makeUseCase(sendingRepository: ChatMediaMessageSendingRepositorySpy(), uploadTurnQueue: turns)
+        let video = try makePreparedVideo()
+        defer { try? FileManager.default.removeItem(at: video.compressedFileURL) }
+        let task = Task {
+            try await useCase.enqueueVideoProcessing(
+                prepared: video, roomID: "room", uploadID: "video", clientMutationID: "mutation",
+                onWaitingForSlot: { withUnsafeCurrentTask { $0?.cancel() } },
+                onReservation: { _ in }, onProgress: { _ in }
+            )
+        }
+        do {
+            _ = try await task.value
+            Issue.record("취소된 영상 전송이 완료되었습니다.")
+        } catch is CancellationError {}
+        let snapshot = await turns.snapshot(lane: .images)
+        #expect(snapshot.activeUploadIDs.isEmpty)
+        #expect(snapshot.waitingUploadIDs.isEmpty)
+    }
+
     @Test func cancelledBatchDoesNotFinalizeAfterLatePut() async throws {
         let repository = ChatMediaMessageSendingRepositorySpy()
         let pair = try makeProcessedImage()

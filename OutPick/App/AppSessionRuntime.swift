@@ -101,15 +101,17 @@ final class AppSessionRuntime {
         await realtimeSocketService.resetMembership()
     }
 
-    func handleSceneDidBecomeActive() async {
+    @discardableResult
+    func handleSceneDidBecomeActive() async -> Bool {
         let generation = sessionGeneration
         if LoginManager.shared.hasAuthenticatedIdentity {
             let status = await LoginManager.shared.recheckDeviceSession(uid: currentUserProvider.canonicalUserID)
-            guard generation == sessionGeneration, status == .active else { return }
+            guard generation == sessionGeneration, status == .active else { return false }
         }
         await presenceManager.handleAppDidBecomeActive()
-        guard generation == sessionGeneration else { return }
+        guard generation == sessionGeneration else { return false }
         await reconnectSocketForForeground(generation: generation)
+        return generation == sessionGeneration
     }
 
     func handleSceneWillResignActive() async {

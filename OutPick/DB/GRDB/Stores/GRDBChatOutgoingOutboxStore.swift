@@ -49,6 +49,14 @@ final class GRDBChatOutgoingOutboxStore: ChatOutgoingOutboxPersisting {
         }
     }
 
+    func endStoredSession(accountID: String) async throws {
+        let version = try await database.dbPool.read { db in
+            try Int.fetchOne(db, sql: "SELECT sessionVersion FROM chatSessionOwner WHERE accountID = ?",
+                             arguments: [accountID])
+        }
+        if let version { try await end(.init(accountID: accountID, version: version)) }
+    }
+
     private func clearPending(_ db: Database) throws {
         let pending = try Row.fetchAll(db, sql: "SELECT roomID, messageID FROM chatOutgoingOutbox")
         for row in pending {

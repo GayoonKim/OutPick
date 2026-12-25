@@ -57,6 +57,22 @@ struct ChatOriginalFileStoreTests {
         await lease.release()
     }
 
+    @Test func accountSwitchAllowsFreshDownloadWhenReturningToSameAccount() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let saved = try await f.load()
+        await saved.release()
+        await f.store.clearAccountCache()
+        let same = f.makeService(account: "A")
+        #expect(try await same.cachedOriginal(f.resource) == nil)
+        let fresh = Task { try await same.acquireOriginal(f.resource, purpose: .viewing) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await fresh.value
+        #expect(lease.isValid)
+        await lease.release()
+    }
+
     @Test func logoutRejectsLateSuccessButReusesCompletedCacheForSameAccount() async throws {
         let f = try Fixture()
         defer { f.clean() }

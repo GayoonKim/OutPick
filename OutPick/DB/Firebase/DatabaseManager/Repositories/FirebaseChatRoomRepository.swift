@@ -233,9 +233,9 @@ final class FirebaseChatRoomRepository: FirebaseChatRoomRepositoryProtocol {
         }
     }
 
-    func updateEditedRoom(original: ChatRoom, edited: ChatRoom, imageChanged: Bool) async throws -> ChatRoom {
+    func updateEditedRoom(original: ChatRoom, edited: ChatRoom, imageChanged: Bool, writerVersion: Int?) async throws -> ChatRoom {
         guard !original.id.isEmpty, original.id == edited.id else { throw FirebaseError.FailedToFetchRoom }
-        let writerVersion = try await LoginManager.shared.writingSessionVersion()
+        guard try await LoginManager.shared.writingSessionVersion() == writerVersion else { throw CancellationError() }
         let ref = db.collection("Rooms").document(original.id)
         let result = try await db.runTransaction { transaction, errorPointer -> Any? in
             do {

@@ -191,7 +191,7 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         await sharedPipelines.outgoingPreview.removeAllCachedImages()
         resetImageDataPaths()
         imageDataCache.removeAllObjects()
-        await ChatOriginalFileStore.shared.removeAll()
+        await ChatOriginalFileStore.shared.clearAccountCache()
     }
 
     static func removeExpiredCacheEntries(at now: Date) async {
