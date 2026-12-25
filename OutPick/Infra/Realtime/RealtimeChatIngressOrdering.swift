@@ -107,10 +107,11 @@ actor ChatRoomStrictSessionActor {
         self.recentReleasedCapacity = max(1, recentReleasedCapacity)
     }
 
-    func start() {
+    func start(auditingServer: Bool = false) {
         guard !isSuspended, !hasSequenceConflict else { return }
         isDegraded = false
-        guard highestObservedSeq > lastReleasedSeq else { return }
+        requiresReconnectAudit = auditingServer
+        guard requiresReconnectAudit || highestObservedSeq > lastReleasedSeq else { return }
         requestRecoveryImmediately()
     }
 

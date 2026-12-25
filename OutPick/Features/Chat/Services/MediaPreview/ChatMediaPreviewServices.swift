@@ -50,8 +50,12 @@ extension ChatVideoDiskCaching { func remove(forKey key: String) async {} }
 protocol ChatStorageURLResolving {
     func url(for path: String) async throws -> URL
     func removeCachedURL(for path: String) async
+    func confirmVisible(_ resource: ChatOriginalResource) async
 }
-extension ChatStorageURLResolving { func removeCachedURL(for path: String) async {} }
+extension ChatStorageURLResolving {
+    func removeCachedURL(for path: String) async {}
+    func confirmVisible(_ resource: ChatOriginalResource) async {}
+}
 
 enum ChatMediaPreviewError: LocalizedError, Equatable {
     case emptyPath, missingSaveSource, photoPermissionDenied, saveFailed
@@ -103,6 +107,11 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
         for key in Array(flights.keys) where key.path == path { flights.removeValue(forKey: key)?.1.cancel() }
         invalidationSubject.send(path)
         scheduleCacheExpiry()
+    }
+
+    func confirmVisible(_ resource: ChatOriginalResource) async {
+        guard !Task.isCancelled, isSessionValid, let expiry = resource.mediaExpiresAt, expiry > now() else { return }
+        removedPaths.remove(resource.path)
     }
 
     func url(for path: String) async throws -> URL { throw ChatVideoPlaybackError.unavailable }

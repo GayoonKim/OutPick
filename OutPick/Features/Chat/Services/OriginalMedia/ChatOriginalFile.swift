@@ -94,8 +94,13 @@ protocol ChatOriginalFileLoading: AnyObject {
     func acquireOriginal(_ resource: ChatOriginalResource, purpose: ChatOriginalPurpose) async throws -> ChatOriginalFileLease
     func cachedOriginal(_ resource: ChatOriginalResource) async throws -> ChatOriginalFileLease?
     func removeOriginal(path: String) async
+    func confirmVisible(_ resource: ChatOriginalResource) async
     func removeExpiredOriginals(at now: Date) async -> Bool
     func invalidateSession()
+}
+
+extension ChatOriginalFileLoading {
+    func confirmVisible(_ resource: ChatOriginalResource) async {}
 }
 
 final class ChatOriginalFileService: ChatOriginalFileLoading, @unchecked Sendable {
@@ -124,6 +129,10 @@ final class ChatOriginalFileService: ChatOriginalFileLoading, @unchecked Sendabl
     }
 
     func removeOriginal(path: String) async { await store.remove(path: path, accountID: accountID) }
+
+    func confirmVisible(_ resource: ChatOriginalResource) async {
+        await store.confirmVisible(resource, accountID: accountID, session: session)
+    }
 
     func removeExpiredOriginals(at now: Date) async -> Bool {
         await store.removeExpired(at: now)

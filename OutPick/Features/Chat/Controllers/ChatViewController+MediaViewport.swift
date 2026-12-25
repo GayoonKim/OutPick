@@ -3,7 +3,8 @@ import UIKit
 extension ChatViewController {
     func prepareInitialDiskImages(readBoundarySeq: Int64?, messages suppliedMessages: [ChatMessage]? = nil) {
         guard mediaDiskPreparationActive, UIApplication.shared.applicationState != .background else { return }
-        let messages = suppliedMessages ?? messageWindowStore.visibleMessages
+        guard mediaReconnect.phase == .ready || mediaReconnect.phase == .offline else { return }
+        let messages = (suppliedMessages ?? messageWindowStore.visibleMessages).filter { !mediaReconnect.requiresCheck($0) }
         let anchor = readBoundarySeq.flatMap { boundary in messages.firstIndex { $0.seq > boundary } } ?? max(0, messages.count - 1)
         let groups = messages.map { message -> [String] in
             guard !message.isDeleted else { return [] }
@@ -68,8 +69,11 @@ extension ChatViewController {
     }
 
     func updateMediaViewport() {
+        guard mediaReconnect.phase == .ready || mediaReconnect.phase == .offline else { return }
         guard mediaViewportActive, UIApplication.shared.applicationState != .background,
               isViewLoaded, view.window != nil, let dataSource else { return }
+        verifyNewMediaIfNeeded()
+        guard mediaReconnect.phase != .checking else { return }
         let collection = chatMessageCollectionView
         let viewport = collection.bounds.inset(by: collection.adjustedContentInset)
         guard viewport.height > 0 else { return }
@@ -84,7 +88,7 @@ extension ChatViewController {
         for (index, item) in items.enumerated() {
             guard case .message(let snapshotMessage) = item else { continue }
             let message = messageWindowStore.message(for: snapshotMessage.ID) ?? snapshotMessage
-            guard !message.isDeleted else { continue }
+            guard !message.isDeleted, !mediaReconnect.requiresCheck(message) else { continue }
             let attachments = message.displayableAttachments
             if message.isLookbookShareMessage {
                 if message.sharedContent?.displayThumbnailPath != nil {

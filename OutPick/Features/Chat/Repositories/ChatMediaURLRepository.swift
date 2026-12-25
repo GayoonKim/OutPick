@@ -21,7 +21,7 @@ struct ChatMediaURLRequest: Hashable, Sendable {
     }
 }
 
-struct ChatMediaURLTicket: Sendable {
+struct ChatMediaURLTicket: Sendable, Equatable {
     let url: URL
     let urlExpiresAt: Date
     let mediaExpiresAt: Date
@@ -246,6 +246,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
     private var downloads: [UUID: Task<(URL, Int), Error>] = [:]
     private var resources: [String: ChatOriginalResource] = [:]
     private var removedPaths = Set<String>()
+    private var confirmedVersions: [String: String] = [:]
     private var expiryTimer: Timer?
     private var valid = true
     nonisolated let validity = ChatOriginalValidity()
@@ -260,6 +261,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
 
     func register(_ resource: ChatOriginalResource, cachePath: String? = nil) {
         guard valid, !removedPaths.contains(resource.path) else { return }
+        if let version = confirmedVersions[resource.path], version != resource.version { return }
         if let previous = resources[resource.path], previous.version != resource.version {
             thumbnails.remove(resource.path)
             if let request = try? ChatMediaURLRequest(path: resource.path) {
@@ -271,6 +273,14 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         resources[resource.path] = resource
         if let cachePath { resources[cachePath] = resource }
     }
+    func confirmVisible(_ resource: ChatOriginalResource) {
+        guard !Task.isCancelled, valid, let expiry = resource.mediaExpiresAt, expiry > now(),
+              !resource.version.isEmpty else { return }
+        removedPaths.remove(resource.path)
+        confirmedVersions[resource.path] = resource.version
+        register(resource)
+    }
+
     func invalidateSession() {
         validity.invalidate()
 #if DEBUG
@@ -299,6 +309,9 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         try Task.checkCancellation()
         guard valid else { throw CancellationError() }
         guard !removedPaths.contains(resource.path) else { throw ChatVideoPlaybackError.unavailable }
+        if let version = confirmedVersions[resource.path], version != resource.version {
+            throw ChatVideoPlaybackError.unavailable
+        }
         if let current = resources[resource.path], current.version != resource.version {
             throw ChatVideoPlaybackError.unavailable
         }
@@ -310,6 +323,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         let request = try ChatMediaURLRequest(path: resource.path)
         prune()
         let ticket: ChatMediaURLTicket
+        var currentFlight = true
         if !forceRefresh, let cached = tickets[request], cached.urlExpiresAt.timeIntervalSince(now()) >= 5 {
             ticket = cached
         }
@@ -329,9 +343,13 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
             }
             do { ticket = try await flight.1.value }
             catch { if flights[request]?.0 == flight.0 { flights[request] = nil }; throw error }
+            currentFlight = flights[request]?.0 == flight.0 || tickets[request] == ticket
             if flights[request]?.0 == flight.0 { flights[request] = nil }
         }
-        do { try validate(resource) }
+        do {
+            try validate(resource)
+            guard currentFlight else { throw CancellationError() }
+        }
         catch {
 #if DEBUG
             if let boundaryQA, boundaryQA.matches(resource) {

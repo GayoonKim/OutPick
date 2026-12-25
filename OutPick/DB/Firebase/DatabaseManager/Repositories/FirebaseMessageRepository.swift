@@ -46,11 +46,32 @@ final class FirebaseMessageRepository: FirebaseMessageRepositoryProtocol {
     func fetchConfirmedMessage(roomID: String, messageID: String) async throws -> ChatMessage? {
         let snapshot = try await db.collection("Rooms").document(roomID)
             .collection("Messages").document(messageID).getDocument(source: .server)
+        return try confirmedMessage(snapshot, roomID: roomID)
+    }
+
+    func fetchConfirmedMediaMessages(roomID: String, messageIDs: [String]) async throws -> [String: ChatMessage] {
+        guard !messageIDs.isEmpty, messageIDs.count <= 30 else { throw ChatMessagePageError.invalidRequest }
+        let snapshot = try await db.collection("Rooms").document(roomID).collection("Messages")
+            .whereField(FieldPath.documentID(), in: messageIDs).getDocuments(source: .server)
+        guard !snapshot.metadata.isFromCache, !snapshot.metadata.hasPendingWrites else {
+            throw ChatVideoPlaybackError.temporarilyUnavailable
+        }
+        var result: [String: ChatMessage] = [:]
+        for document in snapshot.documents {
+            result[document.documentID] = try confirmedMessage(document, roomID: roomID)
+        }
+        return result
+    }
+
+    private func confirmedMessage(_ snapshot: DocumentSnapshot, roomID: String) throws -> ChatMessage? {
+        guard !snapshot.metadata.isFromCache, !snapshot.metadata.hasPendingWrites else {
+            throw ChatVideoPlaybackError.temporarilyUnavailable
+        }
         guard var data = snapshot.data() else { return nil }
         if let visibility = data["moderationVisibilityState"] as? String, visibility != "visible" {
             return nil
         }
-        data["ID"] = messageID
+        data["ID"] = snapshot.documentID
         data["roomID"] = roomID
         guard let message = ChatMessage.from(data), message.seq > 0 else {
             throw ChatMediaUploadError.invalidUploadContract
@@ -60,7 +81,7 @@ final class FirebaseMessageRepository: FirebaseMessageRepositoryProtocol {
 
     func fetchMessageDeletionRevision(roomID: String) async throws -> Int64 {
         guard !roomID.isEmpty else { throw FirebaseError.FailedToFetchRoom }
-        let snapshot = try await db.collection("Rooms").document(roomID).getDocument()
+        let snapshot = try await db.collection("Rooms").document(roomID).getDocument(source: .server)
         guard snapshot.exists else { throw FirebaseError.FailedToFetchRoom }
         return Self.int64(snapshot.get("messageDeletionRevision")) ?? 0
     }
@@ -78,7 +99,7 @@ final class FirebaseMessageRepository: FirebaseMessageRepositoryProtocol {
             .whereField("deletionRevision", isGreaterThan: afterRevision)
             .order(by: "deletionRevision", descending: false)
             .limit(to: min(limit, 100))
-            .getDocuments()
+            .getDocuments(source: .server)
         return snapshot.documents.compactMap { Self.deletionDelta(document: $0, roomID: roomID) }
     }
 

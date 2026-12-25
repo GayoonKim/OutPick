@@ -115,6 +115,25 @@ struct ChatOriginalFileStoreTests {
         catch is CancellationError {} catch { Issue.record("예상하지 못한 오류: \(error)") }
     }
 
+    @Test func serverRestoresOnlyConfirmedGenerationAfterHide() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let old = try await f.load()
+        await f.service.removeOriginal(path: f.resource.path)
+        let restored = ChatOriginalResource(path: f.resource.path, version: "restored", mediaExpiresAt: Date().addingTimeInterval(600))
+        await f.service.confirmVisible(restored)
+        #expect(!old.isValid)
+        await old.release()
+        do { _ = try await f.service.cachedOriginal(f.resource); Issue.record("이전 세대 허용") }
+        catch is CancellationError {}
+        let task = Task { try await f.service.acquireOriginal(restored, purpose: .viewing) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await task.value
+        #expect(lease.isValid)
+        await lease.release()
+    }
+
     @Test func pinnedFileSurvivesPressureAndOverflowFileDisappearsAfterLastLease() async throws {
         let f = try Fixture(capacity: 8)
         defer { f.clean() }

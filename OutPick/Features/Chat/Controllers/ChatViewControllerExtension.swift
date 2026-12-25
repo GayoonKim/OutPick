@@ -207,7 +207,7 @@ extension ChatViewController {
                     self.markPendingImageUploadFailed(messageID: messageID)
                 }
             }
-            await MainActor.run { self.failMediaNetworkSession(error) }
+            await self.failMediaNetworkSession(error)
             print("업로드 실패:", error)
             return nil
         }
@@ -294,7 +294,7 @@ extension ChatViewController {
                     self.markPendingVideoUploadFailed(messageID: messageID)
                 }
             }
-            await MainActor.run { self.failMediaNetworkSession(error) }
+            await self.failMediaNetworkSession(error)
             print("동영상 업로드 실패:", error)
             if !mediaConfirmationsInFlight.contains(messageID) {
                 await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
@@ -383,13 +383,14 @@ extension ChatViewController {
             } catch {
                 consecutiveFailures += 1
                 if consecutiveFailures >= 3 {
-                    await MainActor.run { self.failMediaNetworkSession(error) }
+                    await self.failMediaNetworkSession(error)
                     break
                 }
             }
         }
         guard !mediaSessionInvalidated else { return }
-        if Task.isCancelled || consecutiveFailures >= 3 {
+        // 백그라운드나 네트워크 단절로 조회를 멈춘 경우 서버 처리를 유지하고 다음 복귀 때 대조한다.
+        if Task.isCancelled, mediaDeletingSelectionIDs.contains(messageID) {
             await outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(messageID: messageID)
             if let terminal = try? await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,
                 uploadID: messageID, clientMutationID: clientMutationID) {

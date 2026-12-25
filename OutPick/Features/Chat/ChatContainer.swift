@@ -12,24 +12,53 @@ import Foundation
 final class ChatContainer {
     private let messageCacheSession = ChatMessageCacheSession()
     private let chatControllers = NSHashTable<ChatViewController>.weakObjects()
+    private var networkPhase: ChatMediaReconnectState.Phase = .ready
 
     func trackMediaSession(of controller: ChatViewController) {
         chatControllers.add(controller)
+        switch networkPhase {
+        case .offline: controller.pauseForNetworkLoss()
+        case .checking: controller.beginMediaReconnection()
+        case .unavailable:
+            controller.beginMediaReconnection()
+            controller.mediaReconnectionFailed()
+        case .ended: controller.invalidateMediaSession()
+        case .ready:
+            if DeviceSessionClient.isEnabled { controller.mediaReconnect.requireConfirmationForCachedMedia() }
+        }
+    }
+
+    func pauseForNetworkLoss() {
+        networkPhase = .offline
+        for controller in chatControllers.allObjects { controller.pauseForNetworkLoss() }
+    }
+
+    func beginMediaReconnection() {
+        networkPhase = .checking
+        for controller in chatControllers.allObjects { controller.beginMediaReconnection() }
+    }
+
+    func mediaReconnectionFailed() {
+        networkPhase = .unavailable
+        for controller in chatControllers.allObjects { controller.mediaReconnectionFailed() }
     }
 
     func resumeMediaAfterSessionCheck() {
+        networkPhase = .ready
         for controller in chatControllers.allObjects {
             controller.resumeMediaAfterSessionCheck()
         }
     }
 
     func pauseMediaForSessionCheck() {
+        networkPhase = .checking
         for controller in chatControllers.allObjects {
             controller.pauseMediaForSessionCheck()
         }
     }
 
     func invalidateMessageCacheSession() {
+        networkPhase = .ended
         for controller in chatControllers.allObjects {
             controller.invalidateMediaSession()
         }
@@ -42,6 +71,7 @@ final class ChatContainer {
     }
     private let originalFiles: ChatOriginalFileService
     private let signedDownloads: ChatMediaSignedDownloadService
+    private let mediaCleaner: DefaultChatDeletionMediaCleaner
     let originalFileAccountID: String
     let persistence: ChatPersistenceProvider
     let chatRoomSearchSessionUseCase: any ChatRoomSearchSessionUseCaseProtocol
@@ -143,17 +173,20 @@ final class ChatContainer {
         self.chatVideoPlaybackResolver = playbackResolver
         self.storageDownloadURLCache = playbackResolver
         let searchDeletionFence = ChatSearchDeletionFence()
+        let mediaCleaner = DefaultChatDeletionMediaCleaner(
+            imageLoader: attachmentImageLoader,
+            videoDiskCache: OPVideoDiskCache.shared,
+            storageURLResolver: playbackResolver,
+            originalFiles: originalFiles,
+            signedDownloads: signedDownloads
+        )
+        self.mediaCleaner = mediaCleaner
         let deletionSyncUseCase = ChatDeletionSyncUseCase(
             repository: FirebaseChatDeletionSyncRepository(
                 messageRepository: repositories.messageRepository
             ),
             persistence: persistence.deletionSyncStore,
-            mediaCleaner: DefaultChatDeletionMediaCleaner(
-                imageLoader: attachmentImageLoader,
-                videoDiskCache: OPVideoDiskCache.shared,
-                storageURLResolver: playbackResolver,
-                originalFiles: originalFiles
-            ),
+            mediaCleaner: mediaCleaner,
             searchFence: searchDeletionFence
         )
         self.chatDeletionSyncUseCase = deletionSyncUseCase
@@ -391,7 +424,9 @@ final class ChatContainer {
             deletionSyncUseCase: chatDeletionSyncUseCase,
             roomRoleSession: roleSession,
             roomRoleUseCase: observeRoomRoleUseCase,
-            networkStatusProvider: managers.networkStatusProvider
+            networkStatusProvider: managers.networkStatusProvider,
+            mediaRepository: firebaseRepositories.messageRepository,
+            mediaCleaner: mediaCleaner
         )
     }
 

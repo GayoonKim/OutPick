@@ -8,7 +8,7 @@
 import AVKit
 import UIKit
 
-final class VideoPlayerOverlayVC: UIViewController {
+final class VideoPlayerOverlayVC: UIViewController, ChatRoomMediaAccessControlling {
     private let playback: ChatVideoPlaybackSession
     private let videoResolver: ChatVideoPlaybackResolving
     private let photoLibrarySaver: PhotoLibrarySaving
@@ -118,10 +118,15 @@ final class VideoPlayerOverlayVC: UIViewController {
 
     deinit { saveTask?.cancel() }
 
+    func setRoomMediaAccess(_ allowed: Bool) {
+        if !allowed { saveTask?.cancel() }
+        playback.setRoomMediaAccess(allowed)
+    }
+
     private func renderPlayback(_ state: ChatVideoPlaybackSession.State) {
         statusView.render(state)
         saveButton.isEnabled = playback.canSave && saveTask == nil
-        playerVC.showsPlaybackControls = state == .ready
+        playerVC.showsPlaybackControls = state == .ready && playback.roomMediaAccess
         if state == .expired || state == .closed {
             saveTask?.cancel()
             playerVC.player = nil

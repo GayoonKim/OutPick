@@ -266,6 +266,17 @@ struct RealtimeChatIngressOrderingTests {
         await actor.finish()
     }
 
+    @Test func replacementSubscriptionAuditsSingleMissedMessage() async {
+        let loader = RealtimeGapRecoveryLoaderFake(messages: [makeMessage(seq: 101)])
+        let actor = makeActor(loader: loader, baselineSeq: 100)
+        await actor.start(auditingServer: true)
+        var iterator = actor.messages.makeAsyncIterator()
+        let received = await iterator.next()
+        #expect(received?.seq == 101)
+        #expect(await loader.requestedAfterSeqs == [100])
+        await actor.finish()
+    }
+
     @Test func rejoinAuditsAfterCheckpointWithoutKnownSocketGap() async {
         let loader = RealtimeGapRecoveryLoaderFake(messages: [makeMessage(seq: 101)])
         let actor = makeActor(loader: loader, baselineSeq: 100)

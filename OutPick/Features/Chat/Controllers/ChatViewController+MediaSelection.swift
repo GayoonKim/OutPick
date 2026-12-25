@@ -3,7 +3,7 @@ import PhotosUI
 
 extension ChatViewController {
     func startMediaSelection(_ results: [PHPickerResult], room: ChatRoom) {
-        guard !mediaSessionInvalidated else { return }
+        guard canSendInRoom else { return }
         let id = UUID().uuidString
         #if DEBUG
         print("[MediaQA] event=selection_started selectionID=\(id) count=\(results.count) uptime=\(ProcessInfo.processInfo.systemUptime) epoch=\(Date().timeIntervalSince1970)")
@@ -134,35 +134,46 @@ extension ChatViewController {
     func invalidateMediaSession() {
         guard !mediaSessionInvalidated else { return }
         mediaSessionInvalidated = true
+        mediaReconnect.end()
+        suspendedBeforeUpload.removeAll()
+        mediaReconnectTask?.cancel()
+        mediaReconnectTask = nil
         mediaRestoreTask?.cancel()
         mediaRestoreTask = nil
         stopMediaSelectionSession(reason: "session_invalidated")
     }
 
-    func stopMediaSelectionSession(reason: String = #function) {
+    func stopMediaSelectionSession(reason: String = #function, markFailed: Bool = true) {
         #if DEBUG
         for id in mediaSelectionTasks.keys {
             print("[MediaQA] event=selection_stop_requested selectionID=\(id) reason=\(reason) uptime=\(ProcessInfo.processInfo.systemUptime)")
         }
         #endif
         mediaSessionStopped = true
+        if !markFailed {
+            suspendedBeforeUpload.formUnion(pendingMediaUploadStore.activeMessageIDs.filter {
+                pendingMediaUploadStore.uploadState(for: $0) == .waitingForTurn
+            })
+        }
         mediaSelectionTasks.values.forEach { $0.cancel() }
         pendingMediaUploadStore.cancelAllTasks()
-        guard !mediaSessionInvalidated else { return }
+        guard !mediaSessionInvalidated, markFailed else { return }
         for id in pendingMediaUploadStore.activeMessageIDs {
             if pendingMediaUploadStore.imageUploadState(for: id) != nil { setPendingImageUploadState(.failed, for: id) }
             if pendingMediaUploadStore.videoUploadState(for: id) != nil { setPendingVideoUploadState(.failed, for: id) }
         }
     }
 
-    func failMediaNetworkSession(_ error: Error) {
+    func failMediaNetworkSession(_ error: Error) async {
         guard ChatMediaTransportFailurePolicy.isTransient(error) else { return }
         mediaNetworkFailed = true
         mediaFailedSelectionIDs.formUnion(mediaSelectionTasks.keys)
+        let affected = pendingMediaUploadStore.activeMessageIDs.filter { !pendingMediaUploadStore.isServerReady($0) }
         pendingMediaUploadStore.cancelAllTasks()
-        for id in pendingMediaUploadStore.activeMessageIDs {
+        for id in affected {
             if pendingMediaUploadStore.imageUploadState(for: id) != nil { setPendingImageUploadState(.failed, for: id) }
             if pendingMediaUploadStore.videoUploadState(for: id) != nil { setPendingVideoUploadState(.failed, for: id) }
+            await outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(messageID: id)
         }
         // 선택 준비 Task는 계속 실행해 남은 사진을 실패 묶음으로 보존한다.
     }
@@ -238,7 +249,7 @@ extension ChatViewController {
     }
 
     func retryMediaSelection(_ selection: ChatMediaSelection, room: ChatRoom) {
-        guard !mediaSessionInvalidated, mediaSelectionTasks[selection.selectionID] == nil else { return }
+        guard canSendInRoom, mediaSelectionTasks[selection.selectionID] == nil else { return }
         mediaSessionStopped = false
         mediaNetworkFailed = false
         mediaFailedSelectionIDs.remove(selection.selectionID)

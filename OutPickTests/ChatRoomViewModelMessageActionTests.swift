@@ -209,6 +209,25 @@ struct ChatRoomViewModelMessageActionTests {
         #expect(call.lastReadSeq == 9)
     }
 
+    @Test func reconnectRecoversRoomTailWhenLocalWindowEndsOneMessageEarlier() async throws {
+        let spy = ChatRoomMessageUseCaseSpy()
+        let viewModel = makeViewModel(messageUseCase: spy)
+        let previous = makeMessage(senderUID: "sender", msg: "이전", seq: 100)
+        let missing = makeMessage(senderUID: "sender", msg: "누락", seq: 101)
+        viewModel.applyInitialMessageSyncState(ChatInitialSessionState(window: ChatInitialWindow(
+            messages: [previous], readBoundarySeq: 99, latestSeq: 101, hasMoreOlder: true, hasMoreNewer: true
+        )))
+        spy.pageHandler = { request in
+            #expect(request.range == ChatMessageSequenceRange(lower: 101, upper: 101))
+            return ChatMessagePageResult(messages: [missing], contiguousMessages: [missing],
+                nextBoundarySeq: 101, unresolvedRanges: [])
+        }
+        let recovered = try await viewModel.loadMessagePage(direction: .newer, boundarySeq: previous.seq)
+        #expect(recovered.map(\.seq) == [101])
+        #expect(viewModel.liveMode == .live)
+        #expect(viewModel.windowMaxSeq == 101)
+    }
+
     @Test func catchingUpIncomingKeepsOnlyScalarHighWatermark() {
         let viewModel = makeViewModel()
         viewModel.applyInitialMessageSyncState(

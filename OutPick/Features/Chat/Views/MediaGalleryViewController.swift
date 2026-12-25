@@ -45,6 +45,9 @@ class MediaGalleryViewController: UICollectionViewController {
     private let originalFiles: (any ChatOriginalFileLoading)?
     private var items: [GalleryItem]
     private var expiryTimer: Timer?
+    private var roomMediaAccess = true
+    private var deferredID: String?
+    private var presentedID: String?
 
     init(
         items: [GalleryItem],
@@ -224,6 +227,30 @@ class MediaGalleryViewController: UICollectionViewController {
         }
     }
 
+    func setRoomMediaAccess(_ allowed: Bool) {
+        roomMediaAccess = allowed
+        (presentedViewController as? ChatRoomMediaAccessControlling)?.setRoomMediaAccess(allowed)
+        guard allowed, let id = deferredID else { return }
+        deferredID = nil
+        guard viewIfLoaded?.window != nil, presentedViewController == nil,
+              let item = items.first(where: { $0.id == id }) else { return }
+        open(item)
+    }
+
+    func removeItems(_ ids: Set<String>) {
+        items.removeAll { ids.contains($0.id) }
+        if let id = presentedID, ids.contains(id) {
+            presentedViewController?.dismiss(animated: true)
+            presentedID = nil
+        }
+        configureDataSource()
+    }
+
+    func replaceItems(_ updated: [GalleryItem]) {
+        items = Self.uniqueItems(updated.filter { !$0.isExpired })
+        configureDataSource()
+    }
+
     private func removeExpiredItems() {
         let validItems = items.filter { !$0.isExpired }
         guard validItems.count != items.count else { return }
@@ -332,15 +359,23 @@ extension MediaGalleryViewController {
     override func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
         guard case let .thumb(g) = item else { return }
+        guard roomMediaAccess else { deferredID = g.id; return }
+        open(g)
+    }
+
+    private func open(_ g: GalleryItem) {
+        guard roomMediaAccess, items.contains(g) else { return }
         guard !g.isExpired else { removeExpiredItems(); return }
 
         Task { [weak self] in
             guard let self = self else { return }
+            guard self.roomMediaAccess, self.items.contains(g) else { return }
             if g.isVideo {
                 if let resource = g.playbackResource {
                     do {
                         let playbackAsset = try await self.videoResolver.playbackAsset(for: resource, forceRefresh: false)
-                        guard !g.isExpired, self.videoResolver.isSessionValid, self.viewIfLoaded?.window != nil,
+                        guard self.roomMediaAccess, self.items.contains(g), !g.isExpired,
+                              self.videoResolver.isSessionValid, self.viewIfLoaded?.window != nil,
                               self.presentedViewController == nil else {
                             await playbackAsset.fileLease?.release()
                             self.removeExpiredItems()
@@ -354,6 +389,7 @@ extension MediaGalleryViewController {
                                 photoLibrarySaver: self.photoLibrarySaver
                             )
                             pvc.modalPresentationStyle = .fullScreen
+                            self.presentedID = g.id
                             self.present(pvc, animated: true)
                         }
                     } catch {
@@ -405,6 +441,7 @@ extension MediaGalleryViewController {
                 )
                 viewer.modalPresentationCapturesStatusBarAppearance = true
                 viewer.modalPresentationStyle = .fullScreen
+                self.presentedID = g.id
                 self.present(viewer, animated: true)
             }
         }

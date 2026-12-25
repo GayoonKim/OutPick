@@ -55,6 +55,11 @@ final class ChatExpiryVideoPlayer: AVPlayer {
 }
 
 @MainActor
+protocol ChatRoomMediaAccessControlling: AnyObject {
+    func setRoomMediaAccess(_ allowed: Bool)
+}
+
+@MainActor
 final class ChatVideoPlaybackSession {
     enum State: Equatable {
         case ready, refreshing, expired, closed
@@ -76,6 +81,7 @@ final class ChatVideoPlaybackSession {
     private var resourceLoader: ChatVideoResourceLoader?
     private var position = CMTime.zero
     private var intendedRate: Float = 0
+    private(set) var roomMediaAccess = true
 
     init(asset: ChatVideoPlaybackAsset?, resolver: any ChatVideoPlaybackResolving, now: @escaping () -> Date = Date.init) {
         self.asset = asset
@@ -107,7 +113,7 @@ final class ChatVideoPlaybackSession {
     }
 
     var canSave: Bool {
-        guard asset != nil, state != .expired, state != .closed, resolver.isSessionValid else { return false }
+        guard roomMediaAccess, asset != nil, state != .expired, state != .closed, resolver.isSessionValid else { return false }
         if case .failed(let reason) = state, reason == .permissionDenied || reason == .unavailable { return false }
         return true
     }
@@ -115,8 +121,13 @@ final class ChatVideoPlaybackSession {
     func start() { player.play() }
     func close() { stop(as: .closed) }
 
+    func setRoomMediaAccess(_ allowed: Bool) {
+        roomMediaAccess = allowed
+        onState?(state)
+    }
+
     func retry() {
-        guard case .failed(let error) = state,
+        guard roomMediaAccess, case .failed(let error) = state,
               error == .temporarilyUnavailable || error == .invalidResponse,
               validateMedia() else { return }
         beginRefresh()
@@ -140,7 +151,7 @@ final class ChatVideoPlaybackSession {
     }
 
     private func allowRate(_ rate: Float) -> Bool {
-        guard validateMedia() else { return false }
+        guard (roomMediaAccess || rate == 0), validateMedia() else { return false }
         intendedRate = rate
         if state == .refreshing { return false }
         if case .failed = state { return rate == 0 }
@@ -149,7 +160,7 @@ final class ChatVideoPlaybackSession {
     }
 
     private func allowSeek(_ time: CMTime) -> Bool {
-        guard validateMedia() else { return false }
+        guard roomMediaAccess, validateMedia() else { return false }
         if state == .refreshing { position = time; return false }
         if case .failed = state { position = time; return false }
         if isURLExpired {

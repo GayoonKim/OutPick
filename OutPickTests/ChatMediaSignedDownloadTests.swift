@@ -196,6 +196,29 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
         XCTAssertEqual(repository.calls, calls)
     }
 
+    func testRestoredPathRejectsLateTicketAndPreviousGeneration() async throws {
+        let now = Date()
+        let resource = resource(expiry: now.addingTimeInterval(600))
+        let repository = MediaURLSpy(now: { now }, expiry: resource.mediaExpiresAt!)
+        repository.delayed = true
+        let service = ChatMediaSignedDownloadService(repository: repository, now: { now })
+        let old = Task { try await service.ticket(for: resource) }
+        while repository.continuation == nil { await Task.yield() }
+        service.remove(path: resource.path)
+        service.confirmVisible(resource)
+        repository.finish()
+        do { _ = try await old.value; XCTFail("숨김 이전의 응답을 사용함") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        repository.delayed = false
+        _ = try await service.ticket(for: resource)
+        XCTAssertEqual(repository.calls, 2)
+        let next = ChatOriginalResource(path: resource.path, version: "124", mediaExpiresAt: resource.mediaExpiresAt)
+        service.confirmVisible(next)
+        service.register(resource)
+        XCTAssertThrowsError(try service.validate(resource))
+        try service.validate(next)
+    }
+
     func testInvalidatedSessionDiscardsInFlightHTTPFile() async throws {
         let now = Date()
         let resource = resource(expiry: now.addingTimeInterval(600))

@@ -39,6 +39,7 @@ protocol ChatRoomRouting: AnyObject {
     )
     func showVideoPlayer(from source: ChatViewController, messageID: String, path: String, resource: ChatVideoPlaybackResource?)
     func dismissPresentedMedia(from source: ChatViewController, deletedMessageIDs: Set<String>)
+    func reconcilePresentedMedia(from source: ChatViewController, message: ChatMessage)
     func handleRoomExit(from source: ChatViewController, roomID: String)
     func handleRoomClosure(from source: ChatViewController, event: RealtimeRoomClosureEvent)
 }
@@ -608,7 +609,7 @@ extension ChatCoordinator: ChatRoomRouting {
                 if let resource, resource.mediaExpiresAt <= Date() { playbackAsset = nil }
                 else if let resource { playbackAsset = try await videoResolver.playbackAsset(for: resource, forceRefresh: false) }
                 else { playbackAsset = try await videoResolver.playbackAsset(forPath: path) }
-                guard source.viewIfLoaded?.window != nil, source.presentedViewController == nil,
+                guard source.canOpenMedia, source.viewIfLoaded?.window != nil, source.presentedViewController == nil,
                       videoResolver.isSessionValid else {
                     await playbackAsset?.fileLease?.release()
                     return
@@ -638,6 +639,17 @@ extension ChatCoordinator: ChatRoomRouting {
                     viewController: source
                 )
             }
+        }
+    }
+
+    func reconcilePresentedMedia(from source: ChatViewController, message: ChatMessage) {
+        guard let presented = source.presentedViewController,
+              let context = presentedMediaContexts[ObjectIdentifier(presented)],
+              context.controller === presented, context.messageID == message.ID else { return }
+        if let viewer = presented as? SimpleImageViewerVC {
+            viewer.reconcileVisiblePages(message)
+        } else {
+            dismissPresentedMedia(from: source, deletedMessageIDs: [message.ID])
         }
     }
 

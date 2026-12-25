@@ -881,7 +881,8 @@ actor RealtimeSocketService {
         if let previousSession {
             await previousSession.actor.finish()
         }
-        await strictActor.start()
+        // 새 구독으로 교체된 동안 도착한 마지막 메시지도 서버에서 확인한다.
+        await strictActor.start(auditingServer: true)
 
         let deletionConsumer = makeDeletionConsumer(roomID: roomID)
         return ChatRoomSocketSession(

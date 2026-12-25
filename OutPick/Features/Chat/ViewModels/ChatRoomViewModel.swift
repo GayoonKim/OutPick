@@ -34,6 +34,8 @@ final class ChatRoomViewModel {
     private let lifecycleUseCase: ChatRoomLifecycleUseCaseProtocol
     private let currentUserProvider: CurrentUserProviding
     private let networkStatusProvider: NetworkStatusProviding?
+    private let mediaRepository: FirebaseMessageRepositoryProtocol?
+    private let mediaCleaner: ChatDeletionMediaCleaning?
     private let joinedRoomsStore: JoinedRoomsSessionStoring?
     private let roomReadStateStore: ChatRoomReadStateStore?
     private let userBlockVisibilityStore: any UserBlockVisibilityChecking
@@ -179,7 +181,9 @@ final class ChatRoomViewModel {
         deletionSyncUseCase: ChatDeletionSyncUseCaseProtocol? = nil,
         roomRoleSession: ChatRoomRoleSession? = nil,
         roomRoleUseCase: ObserveChatRoomRoleUseCaseProtocol? = nil,
-        networkStatusProvider: NetworkStatusProviding? = nil
+        networkStatusProvider: NetworkStatusProviding? = nil,
+        mediaRepository: FirebaseMessageRepositoryProtocol? = nil,
+        mediaCleaner: ChatDeletionMediaCleaning? = nil
     ) {
         self.room = room
         self.initialLoadUseCase = initialLoadUseCase
@@ -190,6 +194,8 @@ final class ChatRoomViewModel {
         self.lifecycleUseCase = lifecycleUseCase
         self.currentUserProvider = currentUserProvider
         self.networkStatusProvider = networkStatusProvider
+        self.mediaRepository = mediaRepository
+        self.mediaCleaner = mediaCleaner
         self.joinedRoomsStore = joinedRoomsStore
         self.roomReadStateStore = roomReadStateStore
         self.userBlockVisibilityStore = userBlockVisibilityStore
@@ -266,6 +272,97 @@ final class ChatRoomViewModel {
             return isCurrentUserParticipant ? .member : .joinable
         }
         return try await memberModerationUseCase.loadMyRoomAccess(roomID: roomID)
+    }
+
+    func refreshMediaMessages(_ messages: [ChatMessage], onUpdate: (ChatMessage, ChatMessage) -> Void) async throws {
+        guard let mediaRepository, let mediaCleaner else { throw ChatVideoPlaybackError.temporarilyUnavailable }
+        let candidates = messages.filter(ChatMediaReconnectState.needsCheck)
+        for offset in stride(from: 0, to: candidates.count, by: 30) {
+            try Task.checkCancellation()
+            let batch = candidates.dropFirst(offset).prefix(30)
+            let current = try await mediaRepository.fetchConfirmedMediaMessages(
+                roomID: roomID, messageIDs: batch.map(\.ID)
+            )
+            try Task.checkCancellation()
+            for previous in batch {
+                var message = current[previous.ID] ?? previous
+                guard message.roomID == roomID, message.seq == previous.seq else {
+                    throw ChatMessagePageError.identityConflict
+                }
+                if current[previous.ID] == nil || message.isDeleted || message.mediaExpiresAt.map({ $0 <= Date() }) == true {
+                    message.attachments = []
+                }
+                // 다음 조회가 실패하더라도 이미 확인한 숨김은 화면에서 즉시 반영한다.
+                onUpdate(previous, message)
+                try await refreshMediaCache(previous: previous, current: message, cleaner: mediaCleaner)
+                try Task.checkCancellation()
+                if isCurrentUserParticipant { try await persistIncomingMessage(message) }
+            }
+        }
+    }
+
+    func refreshGalleryMedia(_ items: [ChatRoomSettingMediaItem],
+                             onUpdate: ([ChatRoomSettingMediaItem], [ChatRoomSettingMediaItem]) throws -> Void) async throws {
+        guard let mediaRepository, let mediaCleaner else { throw ChatVideoPlaybackError.temporarilyUnavailable }
+        let groups = Dictionary(grouping: items, by: \.messageID)
+        let ids = Array(groups.keys)
+        for offset in stride(from: 0, to: ids.count, by: 30) {
+            try Task.checkCancellation()
+            let batch = Array(ids.dropFirst(offset).prefix(30))
+            let confirmed = try await mediaRepository.fetchConfirmedMediaMessages(roomID: roomID, messageIDs: batch)
+            try Task.checkCancellation()
+            for id in batch {
+                let previous = groups[id] ?? []
+                let current = previous.compactMap { $0.confirmed(in: confirmed[id]) }
+                try onUpdate(previous, current)
+                for item in previous where !current.contains(where: {
+                    $0.id == item.id && $0.generationThumb == item.generationThumb &&
+                        $0.generationOriginal == item.generationOriginal
+                }) {
+                    if let thumb = item.thumbURL { try await mediaCleaner.clean(.init(kind: .image, path: thumb)) }
+                    if let original = item.originalURL {
+                        try await mediaCleaner.clean(.init(kind: item.isVideo ? .video : .image, path: original))
+                    }
+                }
+                try Task.checkCancellation()
+                if let message = confirmed[id], !message.isDeleted {
+                    await confirmVisibleMedia(message, cleaner: mediaCleaner)
+                }
+            }
+        }
+    }
+
+    private func refreshMediaCache(previous: ChatMessage, current: ChatMessage, cleaner: ChatDeletionMediaCleaning) async throws {
+        let updated = current.attachments
+        for attachment in previous.attachments {
+            let thumb = attachment.thumbResourcePath
+            let original = attachment.originalResourcePath
+            if !thumb.isEmpty, !updated.contains(where: {
+                $0.thumbResourcePath == thumb && $0.generationThumb == attachment.generationThumb
+            }) {
+                try await cleaner.clean(.init(kind: .image, path: thumb))
+            }
+            if !original.isEmpty, !updated.contains(where: {
+                $0.originalResourcePath == original && $0.generationOriginal == attachment.generationOriginal
+            }) {
+                try await cleaner.clean(.init(kind: attachment.type == .video ? .video : .image, path: original))
+            }
+        }
+        try Task.checkCancellation()
+        await confirmVisibleMedia(current, cleaner: cleaner)
+    }
+
+    private func confirmVisibleMedia(_ current: ChatMessage, cleaner: ChatDeletionMediaCleaning) async {
+        guard let expiry = current.mediaExpiresAt, expiry > Date() else { return }
+        for attachment in current.attachments {
+            if let version = attachment.generationThumb, !attachment.thumbResourcePath.isEmpty {
+                await cleaner.confirmVisible(.init(path: attachment.thumbResourcePath, version: version, mediaExpiresAt: expiry))
+            }
+            if let version = attachment.generationOriginal, !attachment.originalResourcePath.isEmpty {
+                await cleaner.confirmVisible(.init(path: attachment.originalResourcePath, version: version,
+                    maximumBytes: attachment.bytesOriginal, mediaExpiresAt: expiry, isVideo: attachment.type == .video))
+            }
+        }
     }
 
     func removeRoomMember(targetUID: String, reason: ChatRoomMemberRemovalReason) async throws {

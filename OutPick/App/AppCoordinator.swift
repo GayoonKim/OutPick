@@ -131,9 +131,18 @@ final class AppCoordinator {
         Self.activeCoordinator = self
         network.startMonitoring()
         reconnectObserver = network.statusPublisher.map(\.isOnline).removeDuplicates()
-            .filter { $0 }.sink { [weak self] _ in
+            .receive(on: DispatchQueue.main).sink { [weak self] online in
                 Task { @MainActor in
-                    guard let self, self.needsForegroundRecovery, self.logoutRouteID == nil else { return }
+                    guard let self, self.logoutRouteID == nil else { return }
+                    if !online {
+                        guard self.localChatSession != nil else { return }
+                        self.sceneGeneration += 1
+                        self.needsForegroundRecovery = true
+                        self.chatContainer?.pauseForNetworkLoss()
+                        return
+                    }
+                    guard self.needsForegroundRecovery else { return }
+                    self.chatContainer?.beginMediaReconnection()
                     await self.resumeForegroundSession()
                 }
             }
@@ -871,6 +880,11 @@ final class AppCoordinator {
         let routeID = authenticatedRouteID
         let generation = sceneGeneration
         guard logoutRouteID == nil, window.windowScene?.activationState == .foregroundActive else { return }
+        if localChatSession != nil, !network.currentStatus.isOnline {
+            needsForegroundRecovery = true
+            chatContainer?.pauseForNetworkLoss()
+            return
+        }
         needsForegroundRecovery = false
         let resumed = confirmed
             ? await appSessionRuntime.resumeConfirmedSession()
@@ -878,6 +892,15 @@ final class AppCoordinator {
         guard generation == sceneGeneration, routeID == authenticatedRouteID, logoutRouteID == nil else { return }
         guard resumed else {
             needsForegroundRecovery = true
+            chatContainer?.mediaReconnectionFailed()
+            guard localChatSession != nil, network.currentStatus.isOnline else { return }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, self.sceneGeneration == generation, self.authenticatedRouteID == routeID,
+                      self.needsForegroundRecovery, self.network.currentStatus.isOnline, self.logoutRouteID == nil else { return }
+                self.chatContainer?.beginMediaReconnection()
+                await self.resumeForegroundSession()
+            }
             return
         }
         chatContainer?.resumeMediaAfterSessionCheck()
@@ -927,6 +950,7 @@ final class AppCoordinator {
     func handleSceneDidEnterBackground() async {
         sceneGeneration += 1
         needsForegroundRecovery = false
+        if localChatSession != nil { chatContainer?.beginMediaReconnection() }
         await appSessionRuntime.handleSceneDidEnterBackground()
     }
 
