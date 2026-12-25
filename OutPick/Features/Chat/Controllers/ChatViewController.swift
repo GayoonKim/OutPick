@@ -2793,8 +2793,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     @MainActor
     private func restoreMediaOutboxIfNeeded(room: ChatRoom) {
         guard !mediaSessionInvalidated, isParticipantPreviewMode == false else { return }
-        if mediaRestoreTask != nil {
-            retryRestoreWhenFinished = true
+        if let current = mediaRestoreTask {
+            retryRestoreWhenFinished = current.isCancelled
             return
         }
         guard !didRestoreMediaOutbox else { return }
@@ -2830,7 +2830,10 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 }
 
                 let staged = await MainActor.run {
-                    self.stageRestoredPendingMedia(retry, room: room)
+                    guard self.pendingMediaUploadStore.uploadState(for: record.messageID) == nil else {
+                        return false
+                    }
+                    return self.stageRestoredPendingMedia(retry, room: room)
                 }
                 guard staged else { continue }
 
