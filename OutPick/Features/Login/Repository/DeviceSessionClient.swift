@@ -161,10 +161,26 @@ struct DeviceSessionClient {
         }
     }
 
+    enum WatchEvent: Equatable {
+        case recheck
+        case ended
+        case logins([Int])
+    }
+
+    static func watchEvent(isCached: Bool, state: String?, versions: [Int]?) -> WatchEvent? {
+        guard !isCached else { return nil }
+        switch state {
+        case "replaced": return .ended
+        case "committed": return .logins(versions ?? [])
+        default: return .recheck
+        }
+    }
+
     @MainActor
     static func observeReplacement(
         for uid: String,
         onLogin: @escaping @MainActor (Int) -> Void,
+        onUnconfirmed: @escaping @MainActor () -> Void,
         onReplacement: @escaping @MainActor () -> Void
     ) async -> ListenerRegistration? {
         guard let user = Auth.auth().currentUser, user.uid == uid,
@@ -176,19 +192,21 @@ struct DeviceSessionClient {
         return Firestore.firestore().collection("deviceSessionTransitions")
             .document(operationID)
             .addSnapshotListener(includeMetadataChanges: true) { snapshot, _ in
-                guard let snapshot, !snapshot.metadata.isFromCache else { return }
-                if snapshot.get("state") as? String == "replaced" {
-                    Task { @MainActor in onReplacement() }
-                    return
-                }
-                guard snapshot.get("state") as? String == "committed",
-                      let versions = snapshot.get("loginVersions") as? [Int] else { return }
+                let event = watchEvent(isCached: snapshot?.metadata.isFromCache == true,
+                                       state: snapshot?.get("state") as? String,
+                                       versions: snapshot?.get("loginVersions") as? [Int])
                 Task { @MainActor in
-                    let key = "OutPick.loginNotice.\(uid).\(UIDevice.persistentDeviceID)"
-                    let seen = UserDefaults.standard.integer(forKey: key)
-                    for version in versions.sorted() where version > seen {
-                        UserDefaults.standard.set(version, forKey: key)
-                        onLogin(version)
+                    guard let event else { return }
+                    switch event {
+                    case .recheck: onUnconfirmed()
+                    case .ended: onReplacement()
+                    case .logins(let versions):
+                        let key = "OutPick.loginNotice.\(uid).\(UIDevice.persistentDeviceID)"
+                        let seen = UserDefaults.standard.integer(forKey: key)
+                        for version in versions.sorted() where version > seen {
+                            UserDefaults.standard.set(version, forKey: key)
+                            onLogin(version)
+                        }
                     }
                 }
             }

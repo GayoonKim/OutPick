@@ -43,6 +43,8 @@ final class LoginManager {
     var deviceIDListener: ListenerRegistration?
     private var replacementListener: ListenerRegistration?
     private var replacementWatchID: UUID?
+    private var watchRecoveryTask: Task<Void, Never>?
+    private var watchRetryDelay = 1
     private var sessionCheckID = UUID()
     @MainActor private(set) var activeSessionVersion: Int?
     private var sessionExitNotice: String?
@@ -370,6 +372,9 @@ final class LoginManager {
             let listener = await DeviceSessionClient.observeReplacement(for: uid, onLogin: { [weak self] version in
                 guard let self, self.replacementWatchID == watchID else { return }
                 self.onNewDeviceLogin?(version)
+            }, onUnconfirmed: { [weak self] in
+                guard let self, self.replacementWatchID == watchID else { return }
+                self.recoverSessionWatch(uid: uid, watchID: watchID)
             }) { [weak self] in
                 guard let self, self.replacementWatchID == watchID else { return }
                 self.handleConfirmedDeviceReplacement()
@@ -380,8 +385,32 @@ final class LoginManager {
             }
             self.replacementListener = listener
             if listener == nil {
-                self.replacementWatchID = nil
-                _ = await self.recheckDeviceSession(uid: uid)
+                self.recoverSessionWatch(uid: uid, watchID: watchID)
+            }
+        }
+    }
+
+    @MainActor
+    private func recoverSessionWatch(uid: String, watchID: UUID) {
+        guard watchRecoveryTask == nil else { return }
+        watchRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled, self.replacementWatchID == watchID {
+                let state = await self.recheckDeviceSession(uid: uid)
+                guard self.replacementWatchID == watchID, !Task.isCancelled else { return }
+                guard state == .active || state == .unavailable else { return }
+                let delay = self.watchRetryDelay
+                self.watchRetryDelay = min(30, delay * 2)
+                do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+                catch { return }
+                if state == .active {
+                    self.replacementListener?.remove()
+                    self.replacementListener = nil
+                    self.replacementWatchID = nil
+                    self.watchRecoveryTask = nil
+                    self.startDeviceSessionReplacementWatch()
+                    return
+                }
             }
         }
     }
@@ -447,6 +476,9 @@ final class LoginManager {
     }
 
     private func stopDeviceSessionReplacementWatch() {
+        watchRecoveryTask?.cancel()
+        watchRecoveryTask = nil
+        watchRetryDelay = 1
         replacementWatchID = nil
         replacementListener?.remove()
         replacementListener = nil

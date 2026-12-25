@@ -108,6 +108,11 @@ final class AppSessionRuntime {
             let status = await LoginManager.shared.recheckDeviceSession(uid: currentUserProvider.canonicalUserID)
             guard generation == sessionGeneration, status == .active else { return false }
         }
+        return await resumeConfirmedSession()
+    }
+
+    func resumeConfirmedSession() async -> Bool {
+        let generation = sessionGeneration
         await presenceManager.handleAppDidBecomeActive()
         guard generation == sessionGeneration else { return false }
         await reconnectSocketForForeground(generation: generation)
@@ -118,11 +123,16 @@ final class AppSessionRuntime {
         await presenceManager.handleAppWillResignActive()
     }
 
-    func handleSceneDidEnterBackground() async {
+    @discardableResult
+    func suspendForSessionEnd() async -> Bool {
         sessionGeneration += 1
         let generation = sessionGeneration
         await realtimeSocketService.suspendForBackground()
-        guard sessionGeneration == generation else { return }
+        return generation == sessionGeneration
+    }
+
+    func handleSceneDidEnterBackground() async {
+        guard await suspendForSessionEnd() else { return }
         await presenceManager.handleAppDidEnterBackground()
     }
 

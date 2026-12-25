@@ -3,6 +3,14 @@ import Testing
 @testable import OutPick
 
 struct DeviceSessionClientTests {
+    @Test func resetRequiresServerCheckAndIgnoresCachedReplacement() {
+        #expect(DeviceSessionClient.watchEvent(isCached: false, state: nil, versions: nil) == .recheck)
+        #expect(DeviceSessionClient.watchEvent(isCached: true, state: "replaced", versions: nil) == nil)
+        #expect(DeviceSessionClient.watchEvent(isCached: false, state: "replaced", versions: nil) == .ended)
+        #expect(DeviceSessionClient.watchEvent(isCached: false, state: "committed", versions: nil) == .logins([]))
+        #expect(DeviceSessionClient.watchEvent(isCached: false, state: "committed", versions: [3, 4]) == .logins([3, 4]))
+    }
+
     @Test func pendingDeletionAllowsOnlyTheCancellationRoute() async throws {
         let transport = SessionTransport(confirmation: nil, state: "deletionPending")
         let client = DeviceSessionClient(transport: transport)

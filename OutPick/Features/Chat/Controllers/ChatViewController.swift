@@ -445,7 +445,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         } else {
             prepareInitialDiskImages(readBoundarySeq: mediaInitialReadBoundary)
         }
-        if mediaSessionStopped && !mediaSessionInvalidated {
+        if !DeviceSessionClient.isEnabled && mediaSessionStopped && !mediaSessionInvalidated {
             mediaSessionStopped = false
             if let room { Task { [weak self] in await self?.restoreMediaSession(room: room) } }
         }
@@ -2782,6 +2782,16 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     }
 
     @MainActor
+    func pauseMediaForSessionCheck() {
+        guard !mediaSessionInvalidated else { return }
+        mediaRestoreTask?.cancel()
+        retryRestoreWhenFinished = false
+        didRestoreMediaOutbox = false
+        stopMediaSelectionSession(reason: "session_check")
+        pendingMediaUploadStore.removeAll()
+    }
+
+    @MainActor
     func resumeMediaAfterSessionCheck() {
         guard !mediaSessionInvalidated, let room, viewIfLoaded?.window != nil, !isParticipantPreviewMode else { return }
         chatRoomViewModel.handleRoomWillAppear()
@@ -2792,7 +2802,11 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func restoreMediaOutboxIfNeeded(room: ChatRoom) {
-        guard !mediaSessionInvalidated, isParticipantPreviewMode == false else { return }
+        guard !mediaSessionInvalidated, !mediaSessionStopped, !isParticipantPreviewMode else { return }
+        if DeviceSessionClient.isEnabled {
+            guard LoginManager.shared.activeSessionVersion != nil,
+                  viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else { return }
+        }
         if let current = mediaRestoreTask {
             retryRestoreWhenFinished = current.isCancelled
             return
@@ -4177,12 +4191,10 @@ extension ChatViewController {
                     if name == UIApplication.didEnterBackgroundNotification {
                         Task { @MainActor [weak self] in
                             self?.mediaViewport.suspend()
-                            self?.stopMediaSelectionSession(reason: "app_background")
                             if DeviceSessionClient.isEnabled {
-                                self?.mediaRestoreTask?.cancel()
-                                self?.retryRestoreWhenFinished = false
-                                self?.didRestoreMediaOutbox = false
-                                self?.pendingMediaUploadStore.removeAll()
+                                self?.pauseMediaForSessionCheck()
+                            } else {
+                                self?.stopMediaSelectionSession(reason: "app_background")
                             }
                         }
                     }

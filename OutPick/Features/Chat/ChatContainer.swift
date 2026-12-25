@@ -23,6 +23,12 @@ final class ChatContainer {
         }
     }
 
+    func pauseMediaForSessionCheck() {
+        for controller in chatControllers.allObjects {
+            controller.pauseMediaForSessionCheck()
+        }
+    }
+
     func invalidateMessageCacheSession() {
         for controller in chatControllers.allObjects {
             controller.invalidateMediaSession()

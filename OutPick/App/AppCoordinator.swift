@@ -366,9 +366,10 @@ final class AppCoordinator {
         sceneGeneration += 1
         needsForegroundRecovery = false
         window.rootViewController?.view.isUserInteractionEnabled = false
+        chatContainer?.pauseMediaForSessionCheck()
         Task { [weak self] in
             guard let self else { return }
-            await appSessionRuntime.handleSceneDidEnterBackground()
+            await appSessionRuntime.suspendForSessionEnd()
             guard routeID == authenticatedRouteID else { return }
             let status = await sessions.finishLocalLogout()
             guard routeID == authenticatedRouteID else { return }
@@ -406,7 +407,9 @@ final class AppCoordinator {
             return
         }
         guard status == .active else { return }
-        await appSessionRuntime.handleSceneDidBecomeActive()
+        guard window.windowScene?.activationState == .foregroundActive else { return }
+        await resumeForegroundSession(confirmed: true)
+        guard !isShowingLogin else { return }
         showLogoutFailure()
     }
 
@@ -854,12 +857,14 @@ final class AppCoordinator {
         await resumeForegroundSession()
     }
 
-    private func resumeForegroundSession() async {
+    private func resumeForegroundSession(confirmed: Bool = false) async {
         let routeID = authenticatedRouteID
         let generation = sceneGeneration
-        guard logoutRouteID == nil else { return }
+        guard logoutRouteID == nil, window.windowScene?.activationState == .foregroundActive else { return }
         needsForegroundRecovery = false
-        let resumed = await appSessionRuntime.handleSceneDidBecomeActive()
+        let resumed = confirmed
+            ? await appSessionRuntime.resumeConfirmedSession()
+            : await appSessionRuntime.handleSceneDidBecomeActive()
         guard generation == sceneGeneration, routeID == authenticatedRouteID, logoutRouteID == nil else { return }
         guard resumed else {
             needsForegroundRecovery = true
