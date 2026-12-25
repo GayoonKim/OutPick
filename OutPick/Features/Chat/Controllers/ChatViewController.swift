@@ -2793,11 +2793,12 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     func resumeMediaAfterSessionCheck() {
-        guard !mediaSessionInvalidated, let room, viewIfLoaded?.window != nil, !isParticipantPreviewMode else { return }
-        chatRoomViewModel.handleRoomWillAppear()
+        guard !mediaSessionInvalidated, !isParticipantPreviewMode else { return }
+        // 뷰어 뒤에 가려진 방도 세션 확인 결과를 보관하고 화면이 다시 열릴 때 복원한다.
         mediaSessionStopped = false
+        guard let room, viewIfLoaded?.window != nil else { return }
+        chatRoomViewModel.handleRoomWillAppear()
         restoreMediaOutboxIfNeeded(room: room)
-        Task { [weak self] in await self?.restoreMediaSession(room: room) }
     }
 
     @MainActor
@@ -2824,7 +2825,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
             }
             guard !Task.isCancelled else { return }
             self.mediaSessionStopped = false
-            await self.restoreMediaSelections(room: room)
+            await self.restoreMediaSession(room: room)
             let records = await self.outgoingOutboxUseCase.pendingMediaRecords(roomID: room.id)
             for record in records {
                 guard !Task.isCancelled, !self.mediaSessionInvalidated else { return }

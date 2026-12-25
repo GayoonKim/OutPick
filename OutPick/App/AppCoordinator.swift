@@ -29,6 +29,7 @@ final class AppCoordinator {
     private let avatarImageManager: AvatarImageManaging
     private let appSessionRuntime: AppSessionRuntime
     private var logoutRouteID: UUID?
+    private var logoutCheckID: UUID?
     private var logoutReconnect: AnyCancellable?
     private weak var logoutRetryAlert: UIAlertController?
     private let network = NWPathNetworkStatusProvider()
@@ -386,9 +387,14 @@ final class AppCoordinator {
     }
 
     private func resolvePendingLogout() async {
-        guard let routeID = logoutRouteID, routeID == authenticatedRouteID, logoutReconnect != nil else { return }
+        guard let routeID = logoutRouteID, routeID == authenticatedRouteID,
+              logoutReconnect != nil, logoutCheckID == nil else { return }
+        // 네트워크 복구, 직접 재시도와 전면 복귀가 겹쳐도 현재 종료 요청만 재확인한다.
+        let checkID = UUID()
+        logoutCheckID = checkID
         let status = await LoginManager.shared.recheckDeviceSession(uid: LoginManager.shared.canonicalUserID)
-        guard routeID == authenticatedRouteID else { return }
+        guard logoutCheckID == checkID, logoutRouteID == routeID, routeID == authenticatedRouteID else { return }
+        logoutCheckID = nil
         if status == .unavailable {
             showPendingLogoutRetry()
             return
@@ -397,6 +403,7 @@ final class AppCoordinator {
     }
 
     private func finishLogout(_ status: DeviceSessionClient.Status) async {
+        logoutCheckID = nil
         logoutReconnect = nil
         logoutRouteID = nil
         window.rootViewController?.view.isUserInteractionEnabled = true
@@ -445,6 +452,7 @@ final class AppCoordinator {
 
     @MainActor
     private func showLogin(windowScene: UIWindowScene) {
+        logoutCheckID = nil
         logoutRouteID = nil
         logoutReconnect = nil
         window.rootViewController?.view.isUserInteractionEnabled = true

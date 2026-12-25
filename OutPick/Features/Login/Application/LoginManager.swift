@@ -46,6 +46,9 @@ final class LoginManager {
     private var watchRecoveryTask: Task<Void, Never>?
     private var watchRetryDelay = 1
     private var sessionCheckID = UUID()
+    private typealias SessionState = (status: DeviceSessionClient.Status, version: Int?)
+    @MainActor private var sessionCheckTask: Task<SessionState?, Never>?
+    @MainActor private var checkingSessionID: UUID?
     @MainActor private(set) var activeSessionVersion: Int?
     private var sessionExitNotice: String?
 
@@ -420,7 +423,20 @@ final class LoginManager {
         guard let sessions = authRepository.deviceSessions else { return .active }
         guard authenticatedUser?.identityKey == uid else { return .unavailable }
         let checkID = sessionCheckID
-        let state = try? await sessions.sessionState()
+        // 같은 로그인에서 겹친 복귀, 소켓 재접속과 상태 조회는 한 응답을 공유한다.
+        let task: Task<SessionState?, Never>
+        if checkingSessionID == checkID, let current = sessionCheckTask {
+            task = current
+        } else {
+            task = Task { try? await sessions.sessionState() }
+            sessionCheckTask = task
+            checkingSessionID = checkID
+        }
+        let state = await task.value
+        if checkingSessionID == checkID {
+            sessionCheckTask = nil
+            checkingSessionID = nil
+        }
         if state == nil, let user = Auth.auth().currentUser, user.uid == uid,
            let token = try? await user.getIDTokenResult(), token.claims["outpickDeviceSession"] == nil,
            checkID == sessionCheckID, Auth.auth().currentUser === user {
