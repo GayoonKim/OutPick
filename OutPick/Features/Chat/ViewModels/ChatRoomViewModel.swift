@@ -313,7 +313,10 @@ final class ChatRoomViewModel {
             try Task.checkCancellation()
             for id in batch {
                 let previous = groups[id] ?? []
-                let current = previous.compactMap { $0.confirmed(in: confirmed[id]) }
+                let entries = confirmed[id].map {
+                    ChatRoomMediaIndexEntry.entries(from: $0, fallbackSentAt: previous.first?.sentAt)
+                } ?? []
+                let current = previous.compactMap { $0.confirmed(in: entries) }
                 try onUpdate(previous, current)
                 for item in previous where !current.contains(where: {
                     $0.id == item.id && $0.generationThumb == item.generationThumb &&

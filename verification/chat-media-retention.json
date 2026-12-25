@@ -125,6 +125,7 @@
         "ChatMediaSignedDownloadTests/testStorageVideoRefreshesOnlyWhenStartingNewRange()",
         "ChatMediaSignedDownloadTests/testExpiredStorageRangeReissuesOnceForSameOffset()",
         "ChatMessageMediaAttachmentMappingTests/hiddenAndUnreadyAttachmentsAreExcludedFromPreview()",
+        "ChatMessageMediaAttachmentMappingTests/galleryKeepsAllEightConfirmedPhotosWhenServerOmitsContentHashes()",
         "ChatMediaSignedDownloadTests/testStorageRangeRejectsWrongGenerationAndLateBytes()",
         "ChatMediaSignedDownloadTests/testStorageRangeRejectsWrongStartAndUnexpectedTotal()",
         "ChatMediaReconnectStateTests/testPendingSelectionOpensOnceAfterServerConfirmation()",
