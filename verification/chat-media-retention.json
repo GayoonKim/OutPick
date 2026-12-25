@@ -124,6 +124,7 @@
         "ChatMediaSignedDownloadTests/testExpiredStorageRangeReissuesOnceForSameOffset()",
         "ChatMessageMediaAttachmentMappingTests/hiddenAndUnreadyAttachmentsAreExcludedFromPreview()",
         "ChatMediaSignedDownloadTests/testStorageRangeRejectsWrongGenerationAndLateBytes()",
+        "ChatMediaSignedDownloadTests/testStorageRangeRejectsWrongStartAndUnexpectedTotal()",
         "ChatMediaSignedDownloadTests/testThumbnailStreamRetriesOnlyUnfinishedPhotos()",
         "ChatMediaSignedDownloadTests/testTicketRejectsExtendedExpiryAndDeletedResource()",
         "ChatMediaSignedDownloadTests/testInvalidatedSessionDiscardsInFlightHTTPFile()",

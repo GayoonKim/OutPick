@@ -75,6 +75,7 @@
         "ChatMediaSignedDownloadTests/testStorageVideoRefreshesOnlyWhenStartingNewRange()",
         "ChatMediaSignedDownloadTests/testExpiredStorageRangeReissuesOnceForSameOffset()",
         "ChatMediaSignedDownloadTests/testStorageRangeRejectsWrongGenerationAndLateBytes()",
+        "ChatMediaSignedDownloadTests/testStorageRangeRejectsWrongStartAndUnexpectedTotal()",
         "ChatMediaSignedDownloadTests/testThumbnailStreamRetriesOnlyUnfinishedPhotos()",
         "ChatVideoPlaybackSessionTests/testMediaExpiryClearsPlayerAndRejectsLateRenewal()",
         "ChatVideoPlaybackSessionTests/testPlayerLoadsStorageRangesAndStopsOnSessionEnd()",

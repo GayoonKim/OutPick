@@ -89,6 +89,20 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
         catch { XCTAssertTrue(error is CancellationError) }
     }
 
+    func testStorageRangeRejectsWrongStartAndUnexpectedTotal() throws {
+        let now = Date()
+        let ticket = ChatMediaURLTicket(url: URL(string: "https://signed.invalid/media")!,
+            urlExpiresAt: now.addingTimeInterval(60), mediaExpiresAt: now.addingTimeInterval(300), generation: "123")
+        let request = ChatStorageRange(ticket: ticket, range: 2...3, maximumSize: 4, bundleSize: nil)
+        for invalid in ["bytes 1-2/4", "bytes 2-3/5", "bytes 2-2/4", "bytes 2-3/*"] {
+            let response = try XCTUnwrap(HTTPURLResponse(url: ticket.url, statusCode: 206, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Range": invalid, "Content-Type": "video/mp4", "x-goog-generation": "123"]))
+            XCTAssertThrowsError(try request.validate(response)) { error in
+                XCTAssertEqual(error as? ChatVideoPlaybackError, .invalidResponse)
+            }
+        }
+    }
+
     func testThumbnailStreamRetriesOnlyUnfinishedPhotos() async throws {
         let now = Date()
         let expiry = now.addingTimeInterval(600)

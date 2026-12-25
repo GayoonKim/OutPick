@@ -6,6 +6,13 @@ import XCTest
 
 @MainActor
 final class ChatVideoPlaybackSessionTests: XCTestCase {
+    private struct SmallRangeReader: ChatVideoChunkReading {
+        let service: ChatMediaSignedDownloadService
+        func videoChunk(_ resource: ChatOriginalResource, offset: Int, limit: Int) async throws -> ChatVideoChunk {
+            try await service.videoChunk(resource, offset: offset, limit: min(limit, 512))
+        }
+    }
+
     func testRangeRejectionPreservesPermissionAndExpiry() async throws {
         let video = try XCTUnwrap(ChatVideoPlaybackResource(roomID: "room", messageID: "message", attachmentID: "attachment",
             path: "gs://ready/rooms/room/messages/message/attachments/attachment/display",
@@ -65,13 +72,13 @@ final class ChatVideoPlaybackSessionTests: XCTestCase {
             path: "gs://ready/rooms/room/messages/message/attachments/attachment/display",
             generation: "123", mediaExpiresAt: expiry))
         let asset = ChatVideoPlaybackAsset(url: URL(string: "outpick-chat-video://media/fixture")!,
-            storagePath: video.path, resource: video, readClient: client)
+            storagePath: video.path, resource: video, readClient: SmallRangeReader(service: client))
         let resolver = SessionPlaybackResolver(asset: asset, now: Date.init)
         let session = ChatVideoPlaybackSession(asset: asset, resolver: resolver)
         defer { session.close() }
         session.start()
         await waitUntil { session.player.currentItem?.status == .readyToPlay }
-        XCTAssertGreaterThanOrEqual(requests.count, 1)
+        XCTAssertGreaterThan(requests.count, 1)
         XCTAssertTrue(requests.allSatisfy { $0.hasPrefix("bytes=") })
         resolver.invalidateSession()
         XCTAssertEqual(session.state, .closed)
