@@ -185,6 +185,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     private var roomAccessGeneration = 0
     private var appLifecycleObservers: [NSObjectProtocol] = []
     private var didRestoreMediaOutbox = false
+    private var retryRestoreWhenFinished = false
     
     deinit {
         let realtimeSubscription = realtimeSubscription
@@ -2791,12 +2792,23 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func restoreMediaOutboxIfNeeded(room: ChatRoom) {
-        guard !mediaSessionInvalidated, !didRestoreMediaOutbox, mediaRestoreTask == nil,
-              isParticipantPreviewMode == false else { return }
+        guard !mediaSessionInvalidated, isParticipantPreviewMode == false else { return }
+        if mediaRestoreTask != nil {
+            retryRestoreWhenFinished = true
+            return
+        }
+        guard !didRestoreMediaOutbox else { return }
         didRestoreMediaOutbox = true
         mediaRestoreTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            defer { self.mediaRestoreTask = nil }
+            guard let self else { return }
+            defer {
+                self.mediaRestoreTask = nil
+                if self.retryRestoreWhenFinished {
+                    self.retryRestoreWhenFinished = false
+                    if !self.mediaSessionStopped { self.restoreMediaOutboxIfNeeded(room: room) }
+                }
+            }
+            guard !Task.isCancelled else { return }
             self.mediaSessionStopped = false
             await self.restoreMediaSelections(room: room)
             let records = await self.outgoingOutboxUseCase.pendingMediaRecords(roomID: room.id)
@@ -4179,6 +4191,7 @@ extension ChatViewController {
                             self?.stopMediaSelectionSession(reason: "app_background")
                             if DeviceSessionClient.isEnabled {
                                 self?.mediaRestoreTask?.cancel()
+                                self?.retryRestoreWhenFinished = false
                                 self?.didRestoreMediaOutbox = false
                                 self?.pendingMediaUploadStore.removeAll()
                             }
