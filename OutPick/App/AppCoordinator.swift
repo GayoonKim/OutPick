@@ -374,6 +374,8 @@ final class AppCoordinator {
             guard routeID == authenticatedRouteID else { return }
             let status = await sessions.finishLocalLogout()
             guard routeID == authenticatedRouteID else { return }
+            // 종료 요청 전에 시작한 조회가 뒤늦게 도착해도 송수신을 재개하지 않는다.
+            LoginManager.shared.invalidateSessionChecks()
             if status == .unavailable {
                 logoutReconnect = network.statusPublisher.map(\.isOnline).removeDuplicates()
                     .dropFirst().filter { $0 }.sink { [weak self] _ in

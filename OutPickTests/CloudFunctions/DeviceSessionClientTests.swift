@@ -3,6 +3,29 @@ import Testing
 @testable import OutPick
 
 struct DeviceSessionClientTests {
+    @MainActor
+    @Test func logoutInvalidatesEarlierSessionCheck() async {
+        let manager = LoginManager()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (responses, reply) = AsyncStream<DeviceSessionClient.Status>.makeStream()
+        let earlier = Task { @MainActor in
+            await manager.sharedSessionCheck { _ in
+                signal.yield()
+                var iterator = responses.makeAsyncIterator()
+                return await iterator.next() ?? .unavailable
+            }
+        }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        manager.invalidateSessionChecks()
+        reply.yield(.active)
+        let later = await manager.sharedSessionCheck { _ in .ended }
+        reply.finish()
+        signal.finish()
+        #expect(later == .ended)
+        #expect(await earlier.value == .unavailable)
+    }
+
     @Test func resetRequiresServerCheckAndIgnoresCachedReplacement() {
         #expect(DeviceSessionClient.watchEvent(isCached: false, state: nil, versions: nil) == .recheck)
         #expect(DeviceSessionClient.watchEvent(isCached: true, state: "replaced", versions: nil) == nil)

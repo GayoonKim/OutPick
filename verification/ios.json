@@ -60,6 +60,7 @@
         "DeviceSessionClientTests/lostLogoutResponseRequiresServerConfirmation()",
         "DeviceSessionClientTests/pendingDeletionAllowsOnlyTheCancellationRoute()",
         "DeviceSessionClientTests/resetRequiresServerCheckAndIgnoresCachedReplacement()",
+        "DeviceSessionClientTests/logoutInvalidatesEarlierSessionCheck()",
         "AccountDeletionUseCaseTests/pendingReceiptCancellationAuthenticatesThenCancelsAndRemovesReceipt()",
         "AccountDeletionUseCaseTests/cancellationRejectsDifferentProviderBeforeAuthenticationOrServerCall()",
         "RealtimeSocketListenerBinderTests/firstBindRegistersExpectedEventSurfaceOnce()",

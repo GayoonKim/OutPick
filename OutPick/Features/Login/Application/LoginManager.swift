@@ -46,8 +46,7 @@ final class LoginManager {
     private var watchRecoveryTask: Task<Void, Never>?
     private var watchRetryDelay = 1
     private var sessionCheckID = UUID()
-    private typealias SessionState = (status: DeviceSessionClient.Status, version: Int?)
-    @MainActor private var sessionCheckTask: Task<SessionState?, Never>?
+    @MainActor private var sessionCheckTask: Task<DeviceSessionClient.Status, Never>?
     @MainActor private var checkingSessionID: UUID?
     @MainActor private(set) var activeSessionVersion: Int?
     private var sessionExitNotice: String?
@@ -422,21 +421,50 @@ final class LoginManager {
     func recheckDeviceSession(uid: String) async -> DeviceSessionClient.Status {
         guard let sessions = authRepository.deviceSessions else { return .active }
         guard authenticatedUser?.identityKey == uid else { return .unavailable }
+        return await sharedSessionCheck { [self] checkID in
+            await refreshSessionState(sessions, uid: uid, checkID: checkID)
+        }
+    }
+
+    @MainActor
+    func invalidateSessionChecks() {
+        sessionCheckID = UUID()
+    }
+
+    @MainActor
+    func sharedSessionCheck(
+        _ check: @escaping @MainActor (UUID) async -> DeviceSessionClient.Status
+    ) async -> DeviceSessionClient.Status {
         let checkID = sessionCheckID
-        // 같은 로그인에서 겹친 복귀, 소켓 재접속과 상태 조회는 한 응답을 공유한다.
-        let task: Task<SessionState?, Never>
+        // 조회를 시작한 작업만 상태를 반영하고 진행 중인 조회를 정리한다.
+        let task: Task<DeviceSessionClient.Status, Never>
         if checkingSessionID == checkID, let current = sessionCheckTask {
             task = current
         } else {
-            task = Task { try? await sessions.sessionState() }
-            sessionCheckTask = task
+            task = Task { @MainActor in
+                defer {
+                    if checkingSessionID == checkID {
+                        sessionCheckTask = nil
+                        checkingSessionID = nil
+                    }
+                }
+                return await check(checkID)
+            }
             checkingSessionID = checkID
+            sessionCheckTask = task
         }
-        let state = await task.value
-        if checkingSessionID == checkID {
-            sessionCheckTask = nil
-            checkingSessionID = nil
-        }
+        let status = await task.value
+        // 종료를 확인한 작업은 로컬 로그아웃을 수행하면서 조회 세대도 바꾼다.
+        if status == .ended, authenticatedUser == nil { return .ended }
+        return checkID == sessionCheckID ? status : .unavailable
+    }
+
+    @MainActor
+    private func refreshSessionState(
+        _ sessions: DeviceSessionClient, uid: String, checkID: UUID
+    ) async -> DeviceSessionClient.Status {
+        let state = try? await sessions.sessionState()
+        guard checkID == sessionCheckID, authenticatedUser?.identityKey == uid else { return .unavailable }
         if state == nil, let user = Auth.auth().currentUser, user.uid == uid,
            let token = try? await user.getIDTokenResult(), token.claims["outpickDeviceSession"] == nil,
            checkID == sessionCheckID, Auth.auth().currentUser === user {
