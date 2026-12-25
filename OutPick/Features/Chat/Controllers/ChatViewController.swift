@@ -2819,23 +2819,15 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                     room: room
                 ) else { continue }
 
-                guard !record.requiresManualMediaRetryAfterRestore,
-                      let session = await self.outgoingOutboxUseCase.mediaSessionPayload(
-                        messageID: record.messageID
-                      ) else {
-                    await MainActor.run {
-                        self.restoreFailedMediaRetryPayload(retry, room: room)
-                    }
+                let session = await self.outgoingOutboxUseCase.mediaSessionPayload(messageID: record.messageID)
+                // 조회 중 취소된 작업과 진행 중인 전송은 어떤 복원 경로에서도 다시 등록하지 않는다.
+                guard !Task.isCancelled, !self.mediaSessionInvalidated, !self.mediaSessionStopped else { return }
+                guard self.pendingMediaUploadStore.uploadState(for: record.messageID) == nil else { continue }
+                guard !record.requiresManualMediaRetryAfterRestore, let session else {
+                    self.restoreFailedMediaRetryPayload(retry, room: room)
                     continue
                 }
-
-                let staged = await MainActor.run {
-                    guard self.pendingMediaUploadStore.uploadState(for: record.messageID) == nil else {
-                        return false
-                    }
-                    return self.stageRestoredPendingMedia(retry, room: room)
-                }
-                guard staged else { continue }
+                guard self.stageRestoredPendingMedia(retry, room: room) else { continue }
 
                 let reconciliation = await self.mediaUploadUseCase.reconcileRestoredMediaProcessing(
                     roomID: room.id,
@@ -2849,13 +2841,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                         messageID: record.messageID,
                         snapshot: snapshot
                     )
-                    await MainActor.run {
-                        self.resumeRestoredMediaMonitoring(
-                            retry,
-                            session: session,
-                            snapshot: snapshot
-                        )
-                    }
+                    guard !Task.isCancelled, !self.mediaSessionInvalidated, !self.mediaSessionStopped else { return }
+                    self.resumeRestoredMediaMonitoring(retry, session: session, snapshot: snapshot)
                 case .resumeUpload:
                     switch retry {
                     case .uploadImages(_, let id, let pairs):
@@ -2879,9 +2866,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                     await self.outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(
                         messageID: record.messageID
                     )
-                    await MainActor.run {
-                        self.restoreFailedMediaRetryPayload(retry, room: room)
-                    }
+                    guard !Task.isCancelled, !self.mediaSessionInvalidated, !self.mediaSessionStopped else { return }
+                    self.restoreFailedMediaRetryPayload(retry, room: room)
                 }
             }
         }
