@@ -59,16 +59,10 @@ struct FirebaseClientConfiguration: Equatable, Sendable {
 }
 
 struct AppRuntimeConfiguration: Equatable, Sendable {
-    struct ChatMediaRead: Equatable, Sendable {
-        let origin: URL
-        let rangeBytes: Int
-    }
-
     let environment: OutPickEnvironment
     let bundleIdentifier: String
     let expectedFirebaseProjectID: String
     let socketURL: URL
-    let chatMediaRead: ChatMediaRead?
     let googleReversedClientID: String
     let kakaoNativeAppKey: String
     let kakaoURLScheme: String
@@ -136,21 +130,6 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
         self.bundleIdentifier = bundleIdentifier
         self.expectedFirebaseProjectID = expectedFirebaseProjectID
         self.socketURL = socketURL
-        let mediaOrigin = infoDictionary["OUTPICK_CHAT_MEDIA_URL"] as? String ?? ""
-        let rangeSize = infoDictionary["OUTPICK_CHAT_MEDIA_RANGE_BYTES"] as? String ?? ""
-        if mediaOrigin.isEmpty && rangeSize.isEmpty {
-            chatMediaRead = nil
-        } else {
-            guard environment == .development, let bytes = Int(rangeSize), bytes > 0,
-                  bytes <= AVAssetExportVideoCompressor.maxChatSourceBytes else {
-                throw AppEnvironmentError.invalidURL("OUTPICK_CHAT_MEDIA_URL")
-            }
-            let origin = try Self.httpsOriginURL("OUTPICK_CHAT_MEDIA_URL", in: infoDictionary)
-            guard origin.absoluteString != OutPickEnvironment.production.expectedSocketURL else {
-                throw AppEnvironmentError.invalidURL("OUTPICK_CHAT_MEDIA_URL")
-            }
-            chatMediaRead = ChatMediaRead(origin: origin, rangeBytes: bytes)
-        }
         self.googleReversedClientID = googleReversedClientID
         self.kakaoNativeAppKey = kakaoNativeAppKey
         self.kakaoURLScheme = kakaoURLScheme

@@ -118,6 +118,8 @@
         "ChatMediaPreviewServicesTests/accountInvalidationDiscardsLateResponse()",
         "ChatVideoPlaybackSessionTests/testPausedURLExpiryRenewsOnResumeAndPreservesPosition()",
         "ChatMediaSignedDownloadTests/testRequestUsesOnlyIdentifiersAndVariant()",
+        "ChatMediaSignedDownloadTests/testStorageVideoSavingAssemblesRangesAndRejectsIncompleteContent()",
+        "ChatVideoPlaybackSessionTests/testPlayerLoadsStorageRangesAndStopsOnSessionEnd()",
         "ChatMediaSignedDownloadTests/testStorageVideoRefreshesOnlyWhenStartingNewRange()",
         "ChatMediaSignedDownloadTests/testExpiredStorageRangeReissuesOnceForSameOffset()",
         "ChatMessageMediaAttachmentMappingTests/hiddenAndUnreadyAttachmentsAreExcludedFromPreview()",

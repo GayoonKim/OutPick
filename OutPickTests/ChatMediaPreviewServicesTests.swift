@@ -112,12 +112,15 @@ struct ChatMediaPreviewServicesTests {
         let resource = resource(expiry: expiry)
         let transport = PlaybackTransportSpy()
         transport.response = ["url": "https://example.com/video?signature=fixture",
-                              "urlExpiresAt": expiry.addingTimeInterval(-10).timeIntervalSince1970 * 1000,
+                              "generation": resource.generation,
+                              "urlExpiresAt": Date().addingTimeInterval(60).timeIntervalSince1970 * 1000,
                               "mediaExpiresAt": expiry.timeIntervalSince1970 * 1000]
-        let repository = CloudFunctionsChatVideoPlaybackURLRepository(transport: transport)
+        let repository = SignedChatVideoPlaybackURLRepository(service: ChatMediaSignedDownloadService(
+            repository: CloudFunctionsChatMediaURLRepository(transport: transport)))
         _ = try await repository.issue(for: resource)
-        #expect(transport.name == "issueChatVideoPlaybackURL")
-        #expect(Set(transport.data.keys) == ["roomID", "messageID", "attachmentID"])
+        #expect(transport.name == "issueChatMediaURL")
+        #expect(Set(transport.data.keys) == ["roomID", "messageID", "attachmentID", "variant"])
+        #expect(transport.data["variant"] as? String == "original")
         transport.response["mediaExpiresAt"] = expiry.addingTimeInterval(1).timeIntervalSince1970 * 1000
         do { _ = try await repository.issue(for: resource); Issue.record("서버 기한 변경 허용") }
         catch { #expect(error as? ChatVideoPlaybackError == .invalidResponse) }

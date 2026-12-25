@@ -128,85 +128,38 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
         XCTAssertEqual(repository.requests, [["a", "b"], ["b"]])
     }
 
-    func testAuthenticatedReadDownloadsOneImageAndAssemblesVideoRanges() async throws {
-        var ranges: [String] = []
-        let client = readClient { request in
-            XCTAssertEqual(request.url?.path, "/chat/media")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer id")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Firebase-AppCheck"), "app")
-            XCTAssertFalse(request.url!.absoluteString.contains("Bearer"))
-            let range = request.value(forHTTPHeaderField: "Range")
-            ranges.append(range ?? "image")
-            switch range {
-            case nil: return try self.mediaResponse(request, bytes: [1, 2, 3, 4, 5])
-            case "bytes=0-1": return try self.mediaResponse(request, bytes: [1, 2], range: "bytes 0-1/5")
-            case "bytes=2-3": return try self.mediaResponse(request, bytes: [3, 4], range: "bytes 2-3/5")
-            case "bytes=4-5": return try self.mediaResponse(request, bytes: [5], range: "bytes 4-4/5")
-            default: throw ChatVideoPlaybackError.invalidResponse
-            }
-        }
-        let service = ChatMediaSignedDownloadService(readClient: client)
+    func testStorageVideoSavingAssemblesRangesAndRejectsIncompleteContent() async throws {
         let image = resource(expiry: Date().addingTimeInterval(600))
         let video = ChatOriginalResource(path: image.path, version: image.version,
-            maximumBytes: 10, mediaExpiresAt: image.mediaExpiresAt, isVideo: true)
+                                         maximumBytes: 2_000_000, mediaExpiresAt: image.mediaExpiresAt, isVideo: true)
+        let repository = MediaURLSpy(now: Date.init, expiry: video.mediaExpiresAt!)
+        let total = 1_048_579
+        var ranges: [String] = []
+        var incomplete = false
+        let service = ChatMediaSignedDownloadService(repository: repository, stream: { request in
+            let range = request.value(forHTTPHeaderField: "Range")!
+            ranges.append(range)
+            let first = range == "bytes=0-1048575"
+            return ChatStorageStream { continuation in
+                let content = first ? "bytes 0-1048575/\(total)" : "bytes 1048576-1048578/\(total)"
+                continuation.yield(.response(HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Range": content, "Content-Type": "video/mp4", "x-goog-generation": "123"])!))
+                continuation.yield(.bytes(Data(repeating: 1, count: first ? 1_048_576 : incomplete ? 2 : 3)))
+                continuation.finish()
+            }
+        })
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
-        for resource in [image, video] {
-            try await service.file(resource: resource, maxBytes: 10, to: file)
-            XCTAssertEqual(try Data(contentsOf: file), Data([1, 2, 3, 4, 5]))
-            try FileManager.default.removeItem(at: file)
-        }
-        XCTAssertEqual(ranges, ["image", "bytes=0-1", "bytes=2-3", "bytes=4-5"])
-    }
-
-    func testAuthenticatedReadRejectsInvalidRangeAndLateFile() async throws {
-        let image = resource(expiry: Date().addingTimeInterval(600))
-        let video = ChatOriginalResource(path: image.path, version: image.version,
-            maximumBytes: 10, mediaExpiresAt: image.mediaExpiresAt, isVideo: true)
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let invalid = readClient { request in
-            try self.mediaResponse(request, bytes: [1, 2], range: "bytes 2-3/5")
-        }
+        try await service.file(resource: video, maxBytes: video.maximumBytes, to: file)
+        XCTAssertEqual(try Data(contentsOf: file).count, total)
+        XCTAssertEqual(ranges, ["bytes=0-1048575", "bytes=1048576-1999999"])
+        try FileManager.default.removeItem(at: file)
+        incomplete = true
         do {
-            try await invalid.file(video, to: file)
-            XCTFail("잘못된 영상 구간을 저장했습니다.")
+            try await service.file(resource: video, maxBytes: video.maximumBytes, to: file)
+            XCTFail("불완전한 영상 저장")
         } catch { XCTAssertEqual(error as? ChatVideoPlaybackError, .invalidResponse) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
-
-        var lateFile: URL?
-        var invalidate: (() -> Void)?
-        let client = readClient { request in
-            let response = try self.mediaResponse(request, bytes: [1, 2, 3, 4, 5])
-            lateFile = response.0
-            invalidate?()
-            return response
-        }
-        let service = ChatMediaSignedDownloadService(readClient: client)
-        invalidate = { service.invalidateSession() }
-        defer { invalidate = nil }
-        do {
-            try await service.file(resource: image, maxBytes: 10, to: file)
-            XCTFail("종료된 세션에 파일을 반환했습니다.")
-        } catch { XCTAssertTrue(error is CancellationError) }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(lateFile).path))
-    }
-
-    private func readClient(_ download: @escaping (URLRequest) async throws -> (URL, HTTPURLResponse)) -> ChatMediaReadClient {
-        ChatMediaReadClient(configuration: .init(origin: URL(string: "https://media.invalid")!, rangeBytes: 2),
-            credentials: { .init(uid: "user", operationID: "A", idToken: "id", appCheck: "app") },
-            download: download)
-    }
-
-    private func mediaResponse(_ request: URLRequest, bytes: [UInt8], range: String? = nil) throws -> (URL, HTTPURLResponse) {
-        var headers = ["X-OutPick-Generation": "123", "X-OutPick-Size": "5",
-                       "Content-Type": range == nil ? "image/jpeg" : "video/mp4"]
-        headers["Content-Range"] = range
-        let response = try XCTUnwrap(HTTPURLResponse(url: request.url!, statusCode: range == nil ? 200 : 206,
-            httpVersion: "HTTP/1.1", headerFields: headers))
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try Data(bytes).write(to: file)
-        return (file, response)
     }
 
     func testTicketRejectsExtendedExpiryAndDeletedResource() async throws {
@@ -394,7 +347,7 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
 }
 
 @MainActor
-private final class MediaURLSpy: ChatMediaURLRepository {
+final class MediaURLSpy: ChatMediaURLRepository {
     var bundle: [ChatThumbnailEntry] = []
     var requests: [[String]] = []
     func issueThumbnails(_ requests: [ChatMediaURLRequest]) async throws -> ChatThumbnailResponse {

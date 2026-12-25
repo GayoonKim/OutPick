@@ -1,5 +1,4 @@
 import Foundation
-import FirebaseFunctions
 
 struct ChatVideoPlaybackResource: Hashable, Sendable {
     let roomID: String
@@ -48,40 +47,4 @@ enum ChatVideoPlaybackError: LocalizedError, Equatable {
 
 protocol ChatVideoPlaybackURLRepository {
     func issue(for resource: ChatVideoPlaybackResource) async throws -> ChatVideoPlaybackURL
-}
-
-final class CloudFunctionsChatVideoPlaybackURLRepository: ChatVideoPlaybackURLRepository {
-    private let transport: any CloudFunctionsTransporting
-    init(transport: any CloudFunctionsTransporting = FirebaseCloudFunctionsTransport()) { self.transport = transport }
-
-    func issue(for resource: ChatVideoPlaybackResource) async throws -> ChatVideoPlaybackURL {
-        do {
-            let response = try await transport.call("issueChatVideoPlaybackURL", data: [
-                "roomID": resource.roomID, "messageID": resource.messageID, "attachmentID": resource.attachmentID
-            ])
-            let decoder = CloudFunctionResponseDecoder(dictionary: response)
-            guard let url = URL(string: try decoder.string("url")), url.scheme == "https", url.host != nil,
-                  let urlExpiresAt = decoder.optionalDate("urlExpiresAt"),
-                  let mediaExpiresAt = decoder.optionalDate("mediaExpiresAt"),
-                  urlExpiresAt <= mediaExpiresAt,
-                  abs(mediaExpiresAt.timeIntervalSince(resource.mediaExpiresAt)) < 0.001 else {
-                throw ChatVideoPlaybackError.invalidResponse
-            }
-            return ChatVideoPlaybackURL(url: url, urlExpiresAt: urlExpiresAt, mediaExpiresAt: mediaExpiresAt)
-        } catch let error as ChatVideoPlaybackError { throw error }
-        catch {
-            let error = error as NSError
-            let details = error.userInfo[FunctionsErrorDetailsKey] as? [String: Any]
-            if details?["errorCode"] as? String == "MEDIA_EXPIRED" { throw ChatVideoPlaybackError.expired }
-            if error.domain == FunctionsErrorDomain {
-                switch FunctionsErrorCode(rawValue: error.code) {
-                case .permissionDenied, .unauthenticated: throw ChatVideoPlaybackError.permissionDenied
-                case .notFound: throw ChatVideoPlaybackError.unavailable
-                default: break
-                }
-            }
-            // 서명 URL이나 SDK 오류의 요청 URL을 화면/로그로 넘기지 않는다.
-            throw ChatVideoPlaybackError.temporarilyUnavailable
-        }
-    }
 }

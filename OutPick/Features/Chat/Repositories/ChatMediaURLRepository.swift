@@ -240,7 +240,6 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
     let stream: (URLRequest) -> ChatStorageStream
     private lazy var thumbnails = ChatThumbnailDownloads(service: self)
     private var videoReads: [UUID: Task<ChatVideoChunk, Error>] = [:]
-    private let readClient: ChatMediaReadClient?
     let now: () -> Date
     private var tickets: [ChatMediaURLRequest: ChatMediaURLTicket] = [:]
     private var flights: [ChatMediaURLRequest: (UUID, Task<ChatMediaURLTicket, Error>)] = [:]
@@ -253,10 +252,9 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
 
     init(repository: any ChatMediaURLRepository = CloudFunctionsChatMediaURLRepository(),
          http: any ChatMediaHTTPDownloading = ChatMediaHTTPDownloader(),
-         readClient: ChatMediaReadClient? = nil, stream: @escaping (URLRequest) -> ChatStorageStream = ChatStorageRange.stream,
+         stream: @escaping (URLRequest) -> ChatStorageStream = ChatStorageRange.stream,
          now: @escaping () -> Date = Date.init) {
         self.repository = repository; self.http = http; self.now = now
-        self.readClient = readClient
         self.stream = stream
     }
 
@@ -280,7 +278,6 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         boundaryQA?.event("sessionInvalidated")
 #endif
         valid = false; tickets.removeAll(); resources.removeAll(); expiryTimer?.invalidate()
-        readClient?.invalidateSession()
         flights.values.forEach { $0.1.cancel() }; flights.removeAll()
         downloads.values.forEach { $0.cancel() }
         downloads.removeAll()
@@ -370,19 +367,6 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         try await file(resource: resource, maxBytes: maxBytes, to: destination)
     }
     func file(resource: ChatOriginalResource, maxBytes: Int, to destination: URL) async throws {
-        if let readClient {
-            try validate(resource)
-            try await readClient.file(resource, to: destination)
-            do {
-                try validate(resource)
-                let size = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                guard size > 0, size <= maxBytes else { throw ImageCachePipelineError.imageTooLarge }
-            } catch {
-                try? FileManager.default.removeItem(at: destination)
-                throw error
-            }
-            return
-        }
         if resource.isVideo {
             guard resource.maximumBytes <= maxBytes else { throw ImageCachePipelineError.imageTooLarge }
             try await saveVideo(resource, to: destination) { try self.validate(resource) }
