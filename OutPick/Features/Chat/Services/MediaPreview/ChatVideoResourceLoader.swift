@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 final class ChatVideoResourceLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
     private let client: ChatMediaReadClient
     private let resource: ChatOriginalResource
+    private(set) var terminalError: ChatVideoPlaybackError?
     private var requests: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     init(client: ChatMediaReadClient, resource: ChatVideoPlaybackResource) {
@@ -24,7 +25,13 @@ final class ChatVideoResourceLoader: NSObject, @preconcurrency AVAssetResourceLo
                 try Task.checkCancellation()
                 request.finishLoading()
             } catch {
-                if !request.isCancelled { request.finishLoading(with: error) }
+                guard !request.isCancelled, !Task.isCancelled else { return }
+                // AVFoundation이 오류를 재구성하기 전에 서버의 거절 사유를 보관한다.
+                if let reason = error as? ChatVideoPlaybackError,
+                   reason == .permissionDenied || reason == .expired || reason == .unavailable {
+                    terminalError = reason
+                }
+                request.finishLoading(with: error)
             }
         }
         return true

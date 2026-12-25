@@ -37,7 +37,7 @@ final class DefaultSocialAuthRepository:
     SocialAuthRepositoryProtocol,
     AccountDeletionReauthenticating {
     private let kakaoAuthBridge: any KakaoAuthBridgeCalling
-    private let deviceSessions: DeviceSessionClient?
+    let deviceSessions: DeviceSessionClient?
 
     init(
         kakaoAuthBridge: any KakaoAuthBridgeCalling,
@@ -75,7 +75,6 @@ final class DefaultSocialAuthRepository:
             }
         }
         guard ok else { return nil }
-        if let deviceSessions, (try? await deviceSessions.isActive()) != true { return nil }
 
         let uid = currentUser.uid
         guard !uid.isEmpty else { return nil }
@@ -132,7 +131,6 @@ final class DefaultSocialAuthRepository:
         }
 
         guard firebaseTokenValid else { return nil }
-        if let deviceSessions, (try? await deviceSessions.isActive()) != true { return nil }
         return authenticatedUser
     }
 
@@ -146,9 +144,10 @@ final class DefaultSocialAuthRepository:
     @MainActor
     private func signInWithGoogle(
         presenter: UIViewController,
-        deviceSessions: DeviceSessionClient?
+        deviceSessions: DeviceSessionClient?,
+        confirmImmediately: Bool = true
     ) async throws -> AuthenticatedUser {
-        let operationID = try await deviceSessions?.begin(provider: .google)
+        let operationID = try await deviceSessions?.begin(provider: .google, deviceID: UIDevice.persistentDeviceID)
         let user: GIDGoogleUser = try await withCheckedThrowingContinuation { cont in
             GIDSignIn.sharedInstance.signIn(
                 withPresenting: presenter, hint: nil, additionalScopes: nil, nonce: operationID
@@ -187,7 +186,7 @@ final class DefaultSocialAuthRepository:
             throw DeviceSessionError.identityChanged
         }
         try await refreshIDToken(for: sessionUser)
-        try await deviceSessions.confirm()
+        if confirmImmediately { try await deviceSessions.confirm(allowPendingDeletion: true) }
         return original
     }
 
@@ -197,9 +196,12 @@ final class DefaultSocialAuthRepository:
     }
 
     @MainActor
-    private func signInWithKakao(deviceSessions: DeviceSessionClient?) async throws -> AuthenticatedUser {
+    private func signInWithKakao(
+        deviceSessions: DeviceSessionClient?,
+        confirmImmediately: Bool = true
+    ) async throws -> AuthenticatedUser {
         // Talk 가능하면 Talk, 아니면 Account
-        let operationID = try await deviceSessions?.begin(provider: .kakao)
+        let operationID = try await deviceSessions?.begin(provider: .kakao, deviceID: UIDevice.persistentDeviceID)
         let oauth: OAuthToken
         if UserApi.isKakaoTalkLoginAvailable() {
             oauth = try await withCheckedThrowingContinuation { cont in
@@ -247,7 +249,8 @@ final class DefaultSocialAuthRepository:
             throw DeviceSessionError.identityChanged
         }
         return try await signInToFirebaseWithKakao(
-            bridge: bridge, kakaoUser: kakaoUser, deviceSessions: deviceSessions
+            bridge: bridge, kakaoUser: kakaoUser, deviceSessions: deviceSessions,
+            confirmImmediately: confirmImmediately
         )
     }
 
@@ -274,9 +277,11 @@ final class DefaultSocialAuthRepository:
     ) async throws -> AuthenticatedUser {
         switch provider {
         case .google:
-            return try await signInWithGoogle(presenter: presenter, deviceSessions: nil)
+            return try await signInWithGoogle(
+                presenter: presenter, deviceSessions: deviceSessions, confirmImmediately: false
+            )
         case .kakao:
-            return try await signInWithKakao(deviceSessions: nil)
+            return try await signInWithKakao(deviceSessions: deviceSessions, confirmImmediately: false)
         }
     }
 
@@ -455,7 +460,8 @@ final class DefaultSocialAuthRepository:
     private func signInToFirebaseWithKakao(
         bridge: KakaoFirebaseAuthBridgeResponse,
         kakaoUser: KakaoSDKUser.User,
-        deviceSessions: DeviceSessionClient? = nil
+        deviceSessions: DeviceSessionClient? = nil,
+        confirmImmediately: Bool = true
     ) async throws -> AuthenticatedUser {
         let firebaseUser = try await signInWithFirebaseCustomToken(bridge.firebaseCustomToken)
         guard firebaseUser.uid == bridge.identityKey else {
@@ -463,7 +469,7 @@ final class DefaultSocialAuthRepository:
         }
         if let deviceSessions {
             try await refreshIDToken(for: firebaseUser)
-            try await deviceSessions.confirm()
+            if confirmImmediately { try await deviceSessions.confirm(allowPendingDeletion: true) }
         }
 
         return AuthenticatedUser(

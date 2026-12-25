@@ -140,7 +140,7 @@
         "VideoSaveLifetimeTests/testChatCloseAfterSubmissionSuccess()",
         "ChatMessageMediaAttachmentMappingTests/directUploadAttachmentPreservesServerRetentionAndGenerationContract()",
         "GRDBChatMediaIndexStoreTests/mediaEntriesUpsertAndPaginateByNewestFirst()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "ChatMessageRecordMapperTests/messageRecordRoundTripPreservesMediaExpiry()",
         "ChatMessageActionPolicyTests/expiredMediaDisablesMessageReportButKeepsReplyBlockAndDeletion()",
         "OutPickTests/galleryStopsWhenRemoteCursorDoesNotAdvance()",

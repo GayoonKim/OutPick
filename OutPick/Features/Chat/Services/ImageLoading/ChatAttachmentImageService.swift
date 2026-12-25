@@ -186,6 +186,14 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         } catch { outcome = Task.isCancelled || error is CancellationError ? "cancelled" : "failed" }
     }
 
+    static func clearAccountCaches() async {
+        for pipeline in currentPipelines() { await pipeline.removeAllCachedImages() }
+        await sharedPipelines.outgoingPreview.removeAllCachedImages()
+        resetImageDataPaths()
+        imageDataCache.removeAllObjects()
+        await ChatOriginalFileStore.shared.removeAll()
+    }
+
     static func removeExpiredCacheEntries(at now: Date) async {
         let index = ChatMediaExpiryCacheIndex.shared
         if await index.requiresCacheRecovery() {

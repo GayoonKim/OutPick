@@ -3,6 +3,25 @@ import Testing
 @testable import OutPick
 
 struct DeviceSessionClientTests {
+    @Test func pendingDeletionAllowsOnlyTheCancellationRoute() async throws {
+        let transport = SessionTransport(confirmation: nil, state: "deletionPending")
+        let client = DeviceSessionClient(transport: transport)
+        try await client.confirm(allowPendingDeletion: true)
+        #expect(try await client.status() == .deletionPending)
+        #expect(try await client.isActive() == false)
+        await #expect(throws: URLError.self) { try await client.confirm() }
+    }
+
+    @Test func lostLogoutResponseRequiresServerConfirmation() async {
+        for (reply, expected) in [("active", DeviceSessionClient.Status.active), ("stale", .ended), ("pending", .unavailable)] {
+            let transport = SessionTransport(confirmation: nil, state: reply)
+            transport.loseLogoutResponse = true
+            let status = await DeviceSessionClient(transport: transport).finishLocalLogout()
+            #expect(status == expected)
+            #expect(transport.calls == ["endDeviceSession", "getDeviceSessionState"])
+        }
+    }
+
     @Test func recoversCommitAfterLostResponse() async throws {
         let transport = SessionTransport(confirmation: nil, state: "active")
         let client = DeviceSessionClient(transport: transport)
@@ -25,31 +44,61 @@ struct DeviceSessionClientTests {
         #expect(transport.calls == ["confirmDeviceSession"])
     }
 
-    @Test func retriesThePreparedSessionAfterDeliveryDrains() async throws {
-        let transport = SessionTransport(confirmation: "draining", state: "pending")
-        transport.nextConfirmation = "active"
+    @Test func confirmsActiveSessionOnFirstRequest() async throws {
+        let transport = SessionTransport(confirmation: "active", state: "active")
 
         try await DeviceSessionClient(transport: transport).confirm()
 
-        #expect(transport.calls == ["confirmDeviceSession", "confirmDeviceSession"])
+        #expect(transport.calls == ["confirmDeviceSession"])
     }
 
-    @Test func repeatedDrainDoesNotCompleteLogin() async {
+    @Test func doesNotRetryObsoleteDrainResponse() async {
         let transport = SessionTransport(confirmation: "draining", state: "pending")
 
         do {
             try await DeviceSessionClient(transport: transport).confirm()
-            Issue.record("발신 정리를 확인하기 전에는 로그인 완료로 처리하면 안 됩니다.")
-        } catch DeviceSessionError.deliveryStillDraining {
+            Issue.record("활성 상태가 아닌 응답은 로그인 완료로 처리하면 안 됩니다.")
+        } catch DeviceSessionError.sessionNotActive {
         } catch {
-            Issue.record("발신 정리를 기다린 뒤 재시도를 안내해야 합니다.")
+            Issue.record("활성 세션을 확인하지 못한 오류가 필요합니다.")
         }
-        #expect(transport.calls.count == 5)
+        #expect(transport.calls == ["confirmDeviceSession"])
+    }
+
+    @Test func sendsDeviceIDForBothProviders() async throws {
+        let transport = SessionTransport(confirmation: "active", state: "active")
+        let client = DeviceSessionClient(transport: transport)
+        for provider in [AuthProvider.google, .kakao] {
+            _ = try await client.begin(provider: provider, deviceID: "fixture-device")
+        }
+        #expect(transport.deviceIDs == ["fixture-device", "fixture-device"])
+    }
+
+    @Test func distinguishesEndedSessionFromUnconfirmedStatus() async throws {
+        let ended = SessionTransport(confirmation: nil, state: "stale")
+        let unknown = SessionTransport(confirmation: nil, state: "pending")
+        let endedStatus = try await DeviceSessionClient(transport: ended).status()
+        let unknownStatus = try await DeviceSessionClient(transport: unknown).status()
+        #expect(endedStatus == .ended)
+        #expect(unknownStatus == .unavailable)
+    }
+
+    @Test func listsDevicesAndEndsOnlySelectedVersion() async throws {
+        let transport = SessionTransport(confirmation: "active", state: "active")
+        let client = DeviceSessionClient(transport: transport)
+        let list = try await client.listSessions()
+        #expect(list.map(\.version) == [1, 2])
+        #expect(list.map(\.isCurrent) == [true, false])
+        try await client.endSession(version: 2)
+        try await client.endSession()
+        #expect(transport.endedVersions == [2, nil])
     }
 
     private final class SessionTransport: CloudFunctionsTransporting {
-        private var confirmation: String?
-        var nextConfirmation: String?
+        var loseLogoutResponse = false
+        private(set) var endedVersions: [Int?] = []
+        private let confirmation: String?
+        private(set) var deviceIDs: [String] = []
         private let state: String
         private(set) var calls: [String] = []
 
@@ -60,9 +109,24 @@ struct DeviceSessionClientTests {
 
         func call(_ name: String, data: [String: Any]) async throws -> [String: Any] {
             calls.append(name)
+            if name == "listDeviceSessions" {
+                let rows: [[String: Any]] = [
+                    ["deviceID": "A", "version": 1, "isCurrent": true, "createdAtMillis": 1000],
+                    ["deviceID": "B", "version": 2, "isCurrent": false, "createdAtMillis": 2000]
+                ]
+                return ["sessions": rows]
+            }
+            if name == "endDeviceSession" {
+                if loseLogoutResponse { throw URLError(.timedOut) }
+                endedVersions.append(data["version"] as? Int)
+                return ["state": "ended"]
+            }
+            if name == "beginDeviceSession" {
+                deviceIDs.append(data["deviceID"] as? String ?? "")
+                return ["operationID": "fixture-operation"]
+            }
             if name == "confirmDeviceSession" {
                 guard let confirmation else { throw URLError(.timedOut) }
-                if let nextConfirmation { self.confirmation = nextConfirmation }
                 return ["state": confirmation]
             }
             return ["state": state]

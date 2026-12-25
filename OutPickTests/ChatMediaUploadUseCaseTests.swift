@@ -543,55 +543,18 @@ struct ChatMediaUploadUseCaseTests {
         #expect(uploader.uploadedSourceIndexes.isEmpty)
     }
 
-    @Test func restoredUploadingSessionHonorsReadyResultFromCancelRace() async {
+    @Test func restoredUploadingSessionResumesOnlyMissingFiles() async {
         let sendingRepository = ChatMediaMessageSendingRepositorySpy()
-        let delayRecorder = DelayRecorder()
-        sendingRepository.statusOutcomes = Array(
-            repeating: .success(makeProcessingSnapshot(status: .uploading)),
-            count: 4
-        )
-        sendingRepository.cancelResult = makeProcessingSnapshot(status: .ready)
-        let useCase = makeUseCase(
-            sendingRepository: sendingRepository,
-            restoreStatusRetryDelays: [2, 4, 8],
-            sleep: { seconds in await delayRecorder.append(seconds) }
-        )
-
+        sendingRepository.statusOutcomes = [.success(makeProcessingSnapshot(status: .uploading))]
+        let useCase = makeUseCase(sendingRepository: sendingRepository, restoreStatusRetryDelays: [])
         let result = await useCase.reconcileRestoredMediaProcessing(
             roomID: "room-1",
             uploadID: "upload-restore",
             clientMutationID: "mutation-restore"
         )
-
-        #expect(result == .resume(makeProcessingSnapshot(status: .ready)))
-        #expect(sendingRepository.cancelCallCount == 1)
-        #expect(await delayRecorder.values() == [2, 4, 8])
-    }
-
-    @Test func restoredUploadingSessionBecomesManualRetryAfterReconciliationExhaustion() async {
-        let sendingRepository = ChatMediaMessageSendingRepositorySpy()
-        let delayRecorder = DelayRecorder()
-        sendingRepository.statusOutcomes = Array(
-            repeating: .success(makeProcessingSnapshot(status: .uploading)),
-            count: 4
-        )
-        sendingRepository.cancelResult = makeProcessingSnapshot(status: .canceled)
-        let useCase = makeUseCase(
-            sendingRepository: sendingRepository,
-            restoreStatusRetryDelays: [2, 4, 8],
-            sleep: { seconds in await delayRecorder.append(seconds) }
-        )
-
-        let result = await useCase.reconcileRestoredMediaProcessing(
-            roomID: "room-1",
-            uploadID: "upload-restore",
-            clientMutationID: "mutation-restore"
-        )
-
-        #expect(result == .manualRetry)
-        #expect(sendingRepository.statusCallCount == 4)
-        #expect(sendingRepository.cancelCallCount == 1)
-        #expect(await delayRecorder.values() == [2, 4, 8])
+        #expect(result == .resumeUpload)
+        #expect(sendingRepository.cancelCallCount == 0)
+        #expect(sendingRepository.statusCallCount == 1)
     }
 
     @Test func restoredStatusErrorsNeverRestartForegroundUpload() async {
@@ -610,9 +573,9 @@ struct ChatMediaUploadUseCaseTests {
             clientMutationID: "mutation-restore"
         )
 
-        #expect(result == .manualRetry)
+        #expect(result == .awaitingConfirmation)
         #expect(sendingRepository.statusCallCount == 4)
-        #expect(sendingRepository.cancelCallCount == 1)
+        #expect(sendingRepository.cancelCallCount == 0)
         #expect(uploader.uploadedSourceIndexes.isEmpty)
     }
 

@@ -530,7 +530,6 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         if routeLifecycleState.shouldFinishAfterDisappearance(isStillInNavigationStack: isStillInNavigationStack) {
             mediaViewport.endSession()
             chatRoomViewModel.invalidateMessagePages()
-            stopMediaSelectionSession(reason: "route_disappeared")
             onRouteRemoved?(self)
         }
     }
@@ -1185,7 +1184,6 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         _ = routeLifecycleState.finishForReplacement()
         mediaViewportActive = false
         mediaViewport.endSession()
-        stopMediaSelectionSession(reason: "coordinator_route_finished")
         latestJumpTask?.cancel()
         latestJumpTask = nil
         clearRealtimePreviewCard()
@@ -2833,6 +2831,23 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                             snapshot: snapshot
                         )
                     }
+                case .resumeUpload:
+                    switch retry {
+                    case .uploadImages(_, let id, let pairs):
+                        self.schedulePendingImageUpload(
+                            roomID: room.id, messageID: id, pairs: pairs,
+                            clientMutationID: session.clientMutationID
+                        )
+                    case .uploadVideo(let roomID, let id, let prepared):
+                        self.schedulePendingVideoUpload(
+                            roomID: roomID, messageID: id, prepared: prepared,
+                            clientMutationID: session.clientMutationID
+                        )
+                    default: break
+                    }
+                case .awaitingConfirmation:
+                    self.didRestoreMediaOutbox = false
+                    return
                 case .manualRetry:
                     await self.outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(
                         messageID: record.messageID
@@ -3147,6 +3162,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 return
             }
             guard await self.canRestartMedia(messageID: messageID, roomID: room.id) else { return }
+            guard !self.mediaSessionInvalidated, !Task.isCancelled else { return }
             guard let payload = self.pendingMediaUploadStore.mediaRetryPayload(for: messageID) else {
                 self.retryOutgoingOutboxMessage(for: messageID)
                 return

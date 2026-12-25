@@ -131,6 +131,13 @@ actor ChatRoomStrictSessionActor {
         requestRecoveryImmediately()
     }
 
+    func recoverAfterDeliveryFailure() {
+        guard !isFinished, !isSuspended, !hasSequenceConflict else { return }
+        isDegraded = false
+        requiresReconnectAudit = true
+        requestRecoveryImmediately()
+    }
+
     func receive(_ message: ChatMessage) {
         guard !isFinished, message.roomID == roomID else { return }
         guard message.seq > 0 else {

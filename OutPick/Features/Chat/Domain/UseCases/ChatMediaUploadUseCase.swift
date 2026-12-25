@@ -347,19 +347,21 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         clientMutationID: String
     ) async -> ChatMediaRestoreReconciliationResult {
         var retryIndex = 0
-        while true {
+        while !Task.isCancelled {
             do {
                 let snapshot = try await sendingRepository.mediaProcessingStatus(
                     roomID: roomID,
                     uploadID: uploadID,
                     clientMutationID: clientMutationID
                 )
+                guard !Task.isCancelled else { return .awaitingConfirmation }
                 switch snapshot.processingStatus {
                 case .queued, .processing, .ready:
                     return .resume(snapshot)
                 case .failed, .canceled, .expired:
                     return .manualRetry
                 case .uploading:
+                    if retryIndex == restoreStatusRetryDelays.count { return .resumeUpload }
                     break
                 }
             } catch {
@@ -367,41 +369,17 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
             }
 
             guard retryIndex < restoreStatusRetryDelays.count else {
-                return await resolveRestoredUploadAfterStatusRetries(
-                    roomID: roomID,
-                    uploadID: uploadID,
-                    clientMutationID: clientMutationID
-                )
+                return .awaitingConfirmation
             }
             let delay = restoreStatusRetryDelays[retryIndex]
             retryIndex += 1
             do {
                 try await sleep(delay)
-                try Task.checkCancellation()
             } catch {
-                return .manualRetry
+                return .awaitingConfirmation
             }
         }
-    }
-
-    private func resolveRestoredUploadAfterStatusRetries(
-        roomID: String,
-        uploadID: String,
-        clientMutationID: String
-    ) async -> ChatMediaRestoreReconciliationResult {
-        guard let snapshot = try? await sendingRepository.cancelMediaUpload(
-            roomID: roomID,
-            uploadID: uploadID,
-            clientMutationID: clientMutationID
-        ) else {
-            return .manualRetry
-        }
-        switch snapshot.processingStatus {
-        case .queued, .processing, .ready:
-            return .resume(snapshot)
-        case .uploading, .failed, .canceled, .expired:
-            return .manualRetry
-        }
+        return .awaitingConfirmation
     }
 
     private func enqueueProcessing(

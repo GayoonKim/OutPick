@@ -20,6 +20,7 @@ final class MyPageViewModel {
     var onOpenBrandRequests: (() -> Void)?
     var onOpenBlockedUsers: (() -> Void)?
     var onDeleteAccount: (() -> Void)?
+    var onManageDevices: (() -> Void)?
 
     let userID: String
     private let accountRepository: CurrentUserAccountRepositoryProtocol

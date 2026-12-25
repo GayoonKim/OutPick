@@ -169,10 +169,13 @@ extension ChatViewController {
 
     func canRestartMedia(messageID: String, roomID: String) async -> Bool {
         guard !mediaSessionInvalidated else { return false }
-        guard let session = await outgoingOutboxUseCase.mediaSessionPayload(messageID: messageID) else { return true }
+        let pendingSession = await outgoingOutboxUseCase.mediaSessionPayload(messageID: messageID)
+        guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
+        guard let session = pendingSession else { return true }
         do {
             let status = try await mediaUploadUseCase.mediaProcessingStatus(roomID: roomID,
                 uploadID: session.uploadID, clientMutationID: session.clientMutationID)
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
             switch status.processingStatus {
             case .ready, .queued, .processing:
                 resumeStatusMonitoring(roomID: roomID, messageID: messageID, clientMutationID: session.clientMutationID,
@@ -182,6 +185,7 @@ extension ChatViewController {
             case .uploading:
                 let canceled = try await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,
                     uploadID: session.uploadID, clientMutationID: session.clientMutationID)
+                guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
                 if canceled.processingStatus == .ready {
                     resumeStatusMonitoring(roomID: roomID, messageID: messageID, clientMutationID: session.clientMutationID,
                         isVideo: session.kind == "video", snapshot: canceled)
@@ -190,6 +194,7 @@ extension ChatViewController {
                 return [.canceled, .failed, .expired].contains(canceled.processingStatus)
             }
         } catch {
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return false }
             guard (error as NSError).userInfo["serverErrorCode"] as? String == "media_reservation_not_found" else { return false }
             // 없음 응답만으로 새 identity를 만들지 않는다. 늦은 예약을 cancel로 차단한다.
             guard let canceled = try? await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,

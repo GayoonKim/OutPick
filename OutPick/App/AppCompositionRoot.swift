@@ -132,6 +132,9 @@ enum AppCompositionRoot {
             userBlockVisibilityStore: userBlockVisibilityStore,
             onSessionReplaced: { uid, operationID in
                 await LoginManager.shared.handleDeviceReplacement(uid: uid, operationID: operationID)
+            },
+            onSessionVerificationNeeded: { uid in
+                await LoginManager.shared.recheckDeviceSession(uid: uid) == .active
             }
         )
         BannerManager.shared.configure(

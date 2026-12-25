@@ -6,6 +6,35 @@ import XCTest
 
 @MainActor
 final class ChatVideoPlaybackSessionTests: XCTestCase {
+    func testRangeRejectionPreservesPermissionAndExpiry() async throws {
+        let video = try XCTUnwrap(ChatVideoPlaybackResource(roomID: "room", messageID: "message", attachmentID: "attachment",
+            path: "gs://ready/rooms/room/messages/message/attachments/attachment/display",
+            generation: "123", mediaExpiresAt: Date().addingTimeInterval(600)))
+        for reason in [ChatVideoPlaybackError.permissionDenied, .expired] {
+            let client = ChatMediaReadClient(
+                configuration: .init(origin: URL(string: "https://media.invalid")!, rangeBytes: 512),
+                credentials: { .init(uid: "user", operationID: "A", idToken: "id", appCheck: "app") },
+                download: { request in
+                    let headers = reason == .expired ? ["X-OutPick-Error": "MEDIA_EXPIRED"] : [:]
+                    let response = try XCTUnwrap(HTTPURLResponse(url: request.url!, statusCode: 403,
+                        httpVersion: "HTTP/1.1", headerFields: headers))
+                    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    try Data().write(to: file)
+                    return (file, response)
+                }
+            )
+            let asset = ChatVideoPlaybackAsset(url: URL(string: "outpick-chat-video://media/fixture")!,
+                storagePath: video.path, resource: video, readClient: client)
+            let resolver = SessionPlaybackResolver(asset: asset, now: Date.init)
+            let session = ChatVideoPlaybackSession(asset: asset, resolver: resolver)
+            defer { session.close() }
+            session.start()
+            await waitUntil { session.state != .ready }
+            XCTAssertEqual(session.state, reason == .expired ? .expired : .failed(.permissionDenied))
+            XCTAssertFalse(session.canSave)
+        }
+    }
+
     func testPlayerLoadsAuthenticatedRangesAndStopsOnSessionEnd() async throws {
         let source = try await syntheticVideo()
         defer { try? FileManager.default.removeItem(at: source) }

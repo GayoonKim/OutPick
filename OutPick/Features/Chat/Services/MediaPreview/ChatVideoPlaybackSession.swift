@@ -106,7 +106,11 @@ final class ChatVideoPlaybackSession {
         }
     }
 
-    var canSave: Bool { asset != nil && state != .expired && state != .closed && resolver.isSessionValid }
+    var canSave: Bool {
+        guard asset != nil, state != .expired, state != .closed, resolver.isSessionValid else { return false }
+        if case .failed(let reason) = state, reason == .permissionDenied || reason == .unavailable { return false }
+        return true
+    }
 
     func start() { player.play() }
     func close() { stop(as: .closed) }
@@ -213,7 +217,10 @@ final class ChatVideoPlaybackSession {
                 case .readyToPlay:
                     if self.state == .refreshing { self.restorePosition() }
                 case .failed:
-                    if self.state == .ready, self.isURLExpired { self.beginRefresh() }
+                    if let reason = self.resourceLoader?.terminalError {
+                        if reason == .expired { self.stop(as: .expired) }
+                        else { self.fail(reason) }
+                    } else if self.state == .ready, self.isURLExpired { self.beginRefresh() }
                     else { self.fail(.temporarilyUnavailable) }
                 default: break
                 }

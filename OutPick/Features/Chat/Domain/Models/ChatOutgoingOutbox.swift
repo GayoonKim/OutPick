@@ -42,6 +42,7 @@ struct ChatOutgoingOutboxRecord: Codable, Equatable, Sendable {
     var terminalAt: Date? = nil
     var expiresAt: Date? = nil
     var sessionPayloadJSON: String? = nil
+    var sessionVersion: Int? = nil
 
     var requiresManualMediaRetryAfterRestore: Bool {
         switch stage {

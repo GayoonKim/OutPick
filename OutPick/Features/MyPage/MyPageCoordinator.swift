@@ -41,6 +41,12 @@ final class MyPageCoordinator {
         viewModel.onDeleteAccount = { [weak self] in
             self?.showAccountDeletion()
         }
+        if let sessions = LoginManager.shared.deviceSessions {
+            viewModel.onManageDevices = { [weak self] in
+                guard let presenter = self?.navigationController else { return }
+                Self.showDevices(from: presenter, sessions: sessions)
+            }
+        }
         rootViewModel = viewModel
         navigationController.setViewControllers([
             MyPageViewController(
@@ -49,6 +55,11 @@ final class MyPageCoordinator {
             )
         ], animated: false)
         navigationController.setNavigationBarHidden(true, animated: false)
+    }
+
+    static func showDevices(from presenter: UIViewController, sessions: DeviceSessionClient) {
+        let list = DeviceListViewController(viewModel: DeviceListViewModel(sessions: sessions))
+        presenter.present(UINavigationController(rootViewController: list), animated: true)
     }
 
     private func showProfileEdit(profile: UserPublicProfile) {

@@ -1,12 +1,13 @@
 import Foundation
 import FirebaseAuth
 import FirebaseFirestore
+import UIKit
 
 enum DeviceSessionError: LocalizedError {
     case missingProviderProof
     case identityChanged
     case sessionNotActive
-    case deliveryStillDraining
+    case sessionUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -16,13 +17,27 @@ enum DeviceSessionError: LocalizedError {
             return "기존 계정과 연결되지 않았습니다."
         case .sessionNotActive:
             return "이 기기의 세션을 활성화하지 못했습니다. 다시 로그인해 주세요."
-        case .deliveryStillDraining:
-            return "이전 기기의 메시지 전송이 아직 끝나지 않았어요. 잠시 후 다시 로그인해 주세요."
+        case .sessionUnavailable:
+            return "기기 상태를 확인하지 못했어요. 인터넷 연결을 확인한 뒤 다시 시도해 주세요."
         }
     }
 }
 
 struct DeviceSessionClient {
+    struct Session: Equatable, Sendable {
+        let version: Int
+        let deviceID: String
+        let createdAt: Date
+        let isCurrent: Bool
+    }
+
+    enum Status: Equatable {
+        case active
+        case ended
+        case unavailable
+        case deletionPending
+    }
+
     struct GoogleCredential {
         let firebaseCustomToken: String
         let identityKey: String
@@ -38,15 +53,14 @@ struct DeviceSessionClient {
         #if DEBUG
         Bundle.main.bundleIdentifier == "GayoonKim.OutPick.dev"
             && (Bundle.main.object(forInfoDictionaryKey: "OUTPICK_EXPECTED_FIREBASE_PROJECT_ID") as? String) == "outpick-test"
-            && ProcessInfo.processInfo.arguments.contains("--outpick-device-session-phase1")
         #else
         false
         #endif
     }
 
-    func begin(provider: AuthProvider) async throws -> String {
+    func begin(provider: AuthProvider, deviceID: String) async throws -> String {
         let response = try await transport.call(
-            "beginDeviceSession", data: ["provider": provider.rawValue]
+            "beginDeviceSession", data: ["provider": provider.rawValue, "deviceID": deviceID]
         )
         return try CloudFunctionResponseDecoder(dictionary: response).string("operationID")
     }
@@ -81,38 +95,76 @@ struct DeviceSessionClient {
         )
     }
 
-    func confirm() async throws {
-        for attempt in 0..<5 {
-            let state = try await confirmState()
-            if state == "active" { return }
-            guard state == "draining" else { throw DeviceSessionError.sessionNotActive }
-            if attempt < 4 {
-                try await Task.sleep(nanoseconds: 350_000_000)
-            }
-        }
-        throw DeviceSessionError.deliveryStillDraining
-    }
-
-    private func confirmState() async throws -> String {
+    func confirm(allowPendingDeletion: Bool = false) async throws {
         let response: [String: Any]
         do {
             response = try await transport.call("confirmDeviceSession", data: [:])
         } catch {
             // 응답을 받지 못해도 서버에서 이미 확정됐을 수 있습니다.
-            guard try await isActive() else { throw error }
-            return "active"
+            let current = try await status()
+            guard current == .active || (allowPendingDeletion && current == .deletionPending) else { throw error }
+            return
         }
-        return try CloudFunctionResponseDecoder(dictionary: response).string("state")
+        guard try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active" else {
+            throw DeviceSessionError.sessionNotActive
+        }
     }
 
     func isActive() async throws -> Bool {
+        try await status() == .active
+    }
+
+    func status() async throws -> Status {
+        try await sessionState().status
+    }
+
+    func sessionState() async throws -> (status: Status, version: Int?) {
         let response = try await transport.call("getDeviceSessionState", data: [:])
-        return try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active"
+        let decoder = CloudFunctionResponseDecoder(dictionary: response)
+        switch try decoder.string("state") {
+        case "active": return (.active, try? decoder.int("version"))
+        case "stale": return (.ended, nil)
+        case "deletionPending": return (.deletionPending, nil)
+        default: return (.unavailable, nil)
+        }
+    }
+
+    func listSessions() async throws -> [Session] {
+        let response = try await transport.call("listDeviceSessions", data: [:])
+        return try CloudFunctionResponseDecoder(dictionary: response).dictionaries("sessions").map { row in
+            let decoder = CloudFunctionResponseDecoder(dictionary: row)
+            return try Session(
+                version: decoder.int("version"),
+                deviceID: decoder.string("deviceID"),
+                createdAt: Date(timeIntervalSince1970: decoder.double("createdAtMillis") / 1000),
+                isCurrent: decoder.bool("isCurrent")
+            )
+        }
+    }
+
+    func endSession(version: Int? = nil) async throws {
+        var data: [String: Any] = [:]
+        if let version { data["version"] = version }
+        let response = try await transport.call("endDeviceSession", data: data)
+        guard try CloudFunctionResponseDecoder(dictionary: response).string("state") == "ended" else {
+            throw DeviceSessionError.sessionUnavailable
+        }
+    }
+
+    func finishLocalLogout() async -> Status {
+        do {
+            try await endSession()
+            return .ended
+        } catch {
+            // 종료 요청을 다시 보내기 전에 서버에서 실제로 적용된 결과를 확인한다.
+            return (try? await status()) ?? .unavailable
+        }
     }
 
     @MainActor
     static func observeReplacement(
         for uid: String,
+        onLogin: @escaping @MainActor (Int) -> Void,
         onReplacement: @escaping @MainActor () -> Void
     ) async -> ListenerRegistration? {
         guard let user = Auth.auth().currentUser, user.uid == uid,
@@ -124,9 +176,21 @@ struct DeviceSessionClient {
         return Firestore.firestore().collection("deviceSessionTransitions")
             .document(operationID)
             .addSnapshotListener(includeMetadataChanges: true) { snapshot, _ in
-                guard let snapshot, !snapshot.metadata.isFromCache,
-                      snapshot.get("state") as? String == "replaced" else { return }
-                Task { @MainActor in onReplacement() }
+                guard let snapshot, !snapshot.metadata.isFromCache else { return }
+                if snapshot.get("state") as? String == "replaced" {
+                    Task { @MainActor in onReplacement() }
+                    return
+                }
+                guard snapshot.get("state") as? String == "committed",
+                      let versions = snapshot.get("loginVersions") as? [Int] else { return }
+                Task { @MainActor in
+                    let key = "OutPick.loginNotice.\(uid).\(UIDevice.persistentDeviceID)"
+                    let seen = UserDefaults.standard.integer(forKey: key)
+                    for version in versions.sorted() where version > seen {
+                        UserDefaults.standard.set(version, forKey: key)
+                        onLogin(version)
+                    }
+                }
             }
     }
 }

@@ -102,8 +102,13 @@ final class AppSessionRuntime {
     }
 
     func handleSceneDidBecomeActive() async {
-        await presenceManager.handleAppDidBecomeActive()
         let generation = sessionGeneration
+        if LoginManager.shared.hasAuthenticatedIdentity {
+            let status = await LoginManager.shared.recheckDeviceSession(uid: currentUserProvider.canonicalUserID)
+            guard generation == sessionGeneration, status == .active else { return }
+        }
+        await presenceManager.handleAppDidBecomeActive()
+        guard generation == sessionGeneration else { return }
         await reconnectSocketForForeground(generation: generation)
     }
 

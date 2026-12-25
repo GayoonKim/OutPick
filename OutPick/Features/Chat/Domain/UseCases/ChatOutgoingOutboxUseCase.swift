@@ -444,7 +444,7 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
               !records.isEmpty else { return }
         try? await outboxPersistence.deleteOutgoingOutboxRecords(roomID: roomID)
         for record in records {
-            try? await messagePersistence.hardDeleteMessage(
+            try? await messagePersistence.deleteUnconfirmedMessage(
                 id: record.messageID,
                 inRoom: record.roomID
             )

@@ -190,7 +190,7 @@ extension ChatViewController {
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
             return snapshot
         } catch {
-            guard !mediaSessionInvalidated else { return nil }
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return nil }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }
@@ -260,7 +260,7 @@ extension ChatViewController {
                 await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
             }
         } catch {
-            guard !mediaSessionInvalidated else { return }
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }

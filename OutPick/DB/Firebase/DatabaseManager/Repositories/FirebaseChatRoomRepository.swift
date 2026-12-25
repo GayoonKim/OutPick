@@ -233,6 +233,43 @@ final class FirebaseChatRoomRepository: FirebaseChatRoomRepositoryProtocol {
         }
     }
 
+    func updateEditedRoom(original: ChatRoom, edited: ChatRoom, imageChanged: Bool) async throws -> ChatRoom {
+        guard !original.id.isEmpty, original.id == edited.id else { throw FirebaseError.FailedToFetchRoom }
+        let writerVersion = try await LoginManager.shared.writingSessionVersion()
+        let ref = db.collection("Rooms").document(original.id)
+        let result = try await db.runTransaction { transaction, errorPointer -> Any? in
+            do {
+                let snapshot = try transaction.getDocument(ref)
+                guard let data = snapshot.data(), let name = data["roomName"] as? String else {
+                    throw FirebaseError.FailedToFetchRoom
+                }
+                let description = data["roomDescription"] as? String ?? ""
+                var saved = edited
+                if original.roomName == edited.roomName { saved.roomName = name }
+                if original.roomDescription == edited.roomDescription { saved.roomDescription = description }
+                var changes = Self.searchIndexData(roomName: saved.roomName, roomDescription: saved.roomDescription)
+                if original.roomName != edited.roomName { changes["roomName"] = saved.roomName }
+                if original.roomDescription != edited.roomDescription { changes["roomDescription"] = saved.roomDescription }
+                if imageChanged {
+                    changes["thumbPath"] = edited.thumbPath as Any? ?? FieldValue.delete()
+                    changes["originalPath"] = edited.originalPath as Any? ?? FieldValue.delete()
+                } else {
+                    saved.thumbPath = data["thumbPath"] as? String
+                    saved.originalPath = data["originalPath"] as? String
+                }
+                if let writerVersion { changes["writerSessionVersion"] = writerVersion }
+                changes["updatedAt"] = FieldValue.serverTimestamp()
+                transaction.updateData(changes, forDocument: ref)
+                return saved
+            } catch {
+                errorPointer?.pointee = error as NSError
+                return nil
+            }
+        }
+        guard let saved = result as? ChatRoom else { throw FirebaseError.FailedToFetchRoom }
+        return saved
+    }
+
     func updateRoomMetadata(
         roomID: String,
         roomName: String,
@@ -573,7 +610,7 @@ final class FirebaseChatRoomRepository: FirebaseChatRoomRepositoryProtocol {
         updateData["roomDescription"] = roomDescription
         updateData["updatedAt"] = FieldValue.serverTimestamp()
         
-        try await db.collection("Rooms").document(room.id).updateData(updateData)
+        try await updateRoomDocument(roomID: room.id, data: updateData)
     }
 
     private func updateRoomDocument(roomID: String, data: [String: Any]) async throws {
@@ -581,7 +618,11 @@ final class FirebaseChatRoomRepository: FirebaseChatRoomRepositoryProtocol {
             throw FirebaseError.FailedToFetchRoom
         }
 
-        try await db.collection("Rooms").document(roomID).updateData(data)
+        var changes = data
+        if let version = try await LoginManager.shared.writingSessionVersion() {
+            changes["writerSessionVersion"] = version
+        }
+        try await db.collection("Rooms").document(roomID).updateData(changes)
     }
     
     func checkRoomName(roomName: String, completion: @escaping (Bool, Error?) -> Void) {

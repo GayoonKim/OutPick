@@ -3,13 +3,13 @@ import Testing
 @testable import OutPick
 
 struct AppDatabaseMigrationTests {
-    @Test func freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns() throws {
+    @Test func freshDatabaseAppliesAllMigrationsWithoutLegacyColumns() throws {
         let database = try TemporaryAppDatabase.make()
 
         try database.dbPool.read { db in
             let identifiers = try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid")
             #expect(identifiers == GRDBMigrationRegistry.identifiers)
-            #expect(identifiers.count == 27)
+            #expect(identifiers.count == 28)
             for table in ["chatSearchSession", "chatSearchHit", "chatSearchBlockedAuthor"] {
                 #expect(try db.tableExists(table))
             }
@@ -38,6 +38,8 @@ struct AppDatabaseMigrationTests {
             #expect(try db.tableExists("chatOutgoingOutbox"))
             let outboxColumns = try db.columns(in: "chatOutgoingOutbox").map(\.name)
             #expect(outboxColumns.contains("sessionPayloadJSON"))
+            #expect(outboxColumns.contains("sessionVersion"))
+            #expect(try db.tableExists("chatSessionOwner"))
             #expect(try db.tableExists("chatDeletionCursor"))
             #expect(try db.tableExists("chatDeletedMessageMarker"))
             let deletionMarkerColumns = try db.columns(in: "chatDeletedMessageMarker").map(\.name)

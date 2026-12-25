@@ -55,6 +55,7 @@ final class UserProfileRepository: UserProfileRepositoryProtocol {
         let joinedRoomRef = db.collection("users").document(userDocumentID)
             .collection("joinedRooms").document(trimmedRoomID)
 
+        let writerVersion = try await LoginManager.shared.writingSessionVersion()
         do {
             let result = try await db.runTransaction { transaction, errorPointer -> Any? in
                 do {
@@ -71,12 +72,14 @@ final class UserProfileRepository: UserProfileRepositoryProtocol {
                     let didWrite = next > current || nextUnread > currentUnread
 
                     if didWrite {
-                        transaction.setData([
+                        var changes: [String: Any] = [
                             "roomID": trimmedRoomID,
                             "lastReadSeq": next,
                             "lastReadUnreadMessageSeq": nextUnread,
                             "updatedAt": FieldValue.serverTimestamp()
-                        ], forDocument: joinedRoomRef, merge: true)
+                        ]
+                        if let writerVersion { changes["writerSessionVersion"] = writerVersion }
+                        transaction.setData(changes, forDocument: joinedRoomRef, merge: true)
                     }
                     return [
                         "current": current,

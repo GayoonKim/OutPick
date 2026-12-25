@@ -1,9 +1,9 @@
 {
   "version": 1,
   "aliases": {
-    "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySixMigrationsWithoutLegacyColumns()": "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()"
+    "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySixMigrationsWithoutLegacyColumns()": "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()"
   },
-  "aliasReason": "기존 gate의 26개 이름은 초기 DB 검사의 현재 27개 마이그레이션 이름에 대응하며 같은 기존 테스트를 검증한다.",
+  "aliasReason": "기존 gate의 26개 이름은 초기 DB 검사의 현재 28개 마이그레이션 이름에 대응하며 같은 기존 테스트를 검증한다.",
   "additionalTests": [
     "AppRuntimeConfigurationTests/bundledRuntimeUsesApprovedKakaoFingerprint()",
     "AppRuntimeConfigurationTests/developmentRejectsUnapprovedKakaoConfiguration()"
@@ -59,7 +59,7 @@
   ],
   "requiredTests": [
     "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
-    "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+    "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
     "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
     "AppRuntimeConfigurationTests/bundledRuntimeUsesApprovedKakaoFingerprint()",
     "AppRuntimeConfigurationTests/developmentConfigurationAcceptsOnlyDevelopmentBoundaries()",
@@ -334,7 +334,7 @@
         "VideoSaveLifetimeTests/testChatCloseAfterSubmissionSuccess()",
         "ChatMessageMediaAttachmentMappingTests/directUploadAttachmentPreservesServerRetentionAndGenerationContract()",
         "GRDBChatMediaIndexStoreTests/mediaEntriesUpsertAndPaginateByNewestFirst()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "ChatMessageRecordMapperTests/messageRecordRoundTripPreservesMediaExpiry()",
         "ChatMessageActionPolicyTests/expiredMediaDisablesMessageReportButKeepsReplyBlockAndDeletion()",
         "OutPickTests/galleryStopsWhenRemoteCursorDoesNotAdvance()",
@@ -392,7 +392,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -546,7 +546,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -599,7 +599,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -667,7 +667,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -745,7 +745,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -835,7 +835,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -917,7 +917,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",
@@ -1002,7 +1002,7 @@
         "LookbookImportQueueContractTests/receiptMustMatchRequestBrandAndQueueKind()",
         "GRDBLookbookImportRequestStoreTests/samePendingPayloadReusesSameIdentityButOtherAccountsStayIsolated()",
         "GRDBLookbookImportRequestStoreTests/onlySettledRecordsExpireAndUnresolvedRecordsRemain()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "CloudFunctionsBrandRepositoryTests/coversPublicSearchCallableContract()"
       ]
