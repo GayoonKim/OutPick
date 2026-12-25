@@ -135,6 +135,9 @@ enum AppCompositionRoot {
             },
             onSessionVerificationNeeded: { uid in
                 await LoginManager.shared.recheckDeviceSession(uid: uid) == .active
+            },
+            onSessionConnected: { uid in
+                AppCoordinator.activeCoordinator?.resumeInterruptedUploads(uid: uid)
             }
         )
         BannerManager.shared.configure(

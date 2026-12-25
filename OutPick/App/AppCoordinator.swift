@@ -34,6 +34,7 @@ final class AppCoordinator {
     private let network = NWPathNetworkStatusProvider()
     private var reconnectObserver: AnyCancellable?
     private var needsForegroundRecovery = false
+    private var sceneGeneration = 0
     private let chatPersistence: ChatPersistenceProvider
     private var localChatSession: ChatLocalSession?
     private let rolloutDecisionUseCase: LoadAppRolloutDecisionUseCase
@@ -362,6 +363,8 @@ final class AppCoordinator {
         }
         let routeID = authenticatedRouteID
         logoutRouteID = routeID
+        sceneGeneration += 1
+        needsForegroundRecovery = false
         window.rootViewController?.view.isUserInteractionEnabled = false
         Task { [weak self] in
             guard let self else { return }
@@ -839,9 +842,11 @@ final class AppCoordinator {
 
     @MainActor
     func handleSceneDidBecomeActive() async {
+        sceneGeneration += 1
+        let generation = sceneGeneration
         await ChatAttachmentImageService.removeExpiredCacheEntries(at: Date())
-        guard hasCompletedInitialRolloutCheck else { return }
-        guard await applyCurrentRolloutDecision() else { return }
+        guard generation == sceneGeneration, hasCompletedInitialRolloutCheck else { return }
+        guard await applyCurrentRolloutDecision(), generation == sceneGeneration else { return }
         if logoutRouteID != nil {
             await resolvePendingLogout()
             return
@@ -851,15 +856,24 @@ final class AppCoordinator {
 
     private func resumeForegroundSession() async {
         let routeID = authenticatedRouteID
+        let generation = sceneGeneration
+        guard logoutRouteID == nil else { return }
         needsForegroundRecovery = false
         let resumed = await appSessionRuntime.handleSceneDidBecomeActive()
-        guard routeID == authenticatedRouteID, logoutRouteID == nil else { return }
+        guard generation == sceneGeneration, routeID == authenticatedRouteID, logoutRouteID == nil else { return }
         guard resumed else {
             needsForegroundRecovery = true
             return
         }
         chatContainer?.resumeMediaAfterSessionCheck()
         consumePendingNotificationRouteIfPossible()
+    }
+
+    func resumeInterruptedUploads(uid: String) {
+        guard logoutRouteID == nil, window.windowScene?.activationState == .foregroundActive,
+              localChatSession?.accountID == uid,
+              localChatSession?.version == LoginManager.shared.activeSessionVersion else { return }
+        chatContainer?.resumeMediaAfterSessionCheck()
     }
 
     private func applyCurrentRolloutDecision() async -> Bool {
@@ -896,6 +910,7 @@ final class AppCoordinator {
 
     @MainActor
     func handleSceneDidEnterBackground() async {
+        sceneGeneration += 1
         needsForegroundRecovery = false
         await appSessionRuntime.handleSceneDidEnterBackground()
     }

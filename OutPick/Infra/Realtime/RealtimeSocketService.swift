@@ -677,6 +677,7 @@ actor RealtimeSocketService {
     private let reconnectIdentityRefresher: @Sendable (SocketSessionIdentity) async throws -> SocketSessionIdentity
     private let onSessionReplaced: @Sendable (String, String) async -> Void
     private let onSessionVerificationNeeded: @Sendable (String) async -> Bool
+    private let onSessionConnected: @MainActor @Sendable (String) -> Void
     private struct RoomClosedObserver {
         let roomID: String
         let continuation: AsyncStream<RealtimeRoomClosureEvent>.Continuation
@@ -715,7 +716,8 @@ actor RealtimeSocketService {
             try await SocketSessionIdentity.refreshingIDToken(for: $0)
         },
         onSessionReplaced: @escaping @Sendable (String, String) async -> Void = { _, _ in },
-        onSessionVerificationNeeded: @escaping @Sendable (String) async -> Bool = { _ in true }
+        onSessionVerificationNeeded: @escaping @Sendable (String) async -> Bool = { _ in true },
+        onSessionConnected: @escaping @MainActor @Sendable (String) -> Void = { _ in }
     ) {
         self.gapRecoveryLoader = gapRecoveryLoader
         self.userBlockVisibilityStore = userBlockVisibilityStore
@@ -723,6 +725,7 @@ actor RealtimeSocketService {
         self.reconnectIdentityRefresher = reconnectIdentityRefresher
         self.onSessionReplaced = onSessionReplaced
         self.onSessionVerificationNeeded = onSessionVerificationNeeded
+        self.onSessionConnected = onSessionConnected
         startPathMonitor()
     }
 
@@ -1711,6 +1714,9 @@ actor RealtimeSocketService {
         }
 
         resumeConnectWaiters()
+        if let uid = identity?.uid {
+            Task { @MainActor [onSessionConnected] in onSessionConnected(uid) }
+        }
     }
 
     private func handleSocketError(_ data: [Any], generation: UInt64) async {

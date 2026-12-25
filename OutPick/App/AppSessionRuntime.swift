@@ -119,8 +119,11 @@ final class AppSessionRuntime {
     }
 
     func handleSceneDidEnterBackground() async {
-        await presenceManager.handleAppDidEnterBackground()
+        sessionGeneration += 1
+        let generation = sessionGeneration
         await realtimeSocketService.suspendForBackground()
+        guard sessionGeneration == generation else { return }
+        await presenceManager.handleAppDidEnterBackground()
     }
 
     private func syncJoinedRooms(_ joinedSet: Set<String>) {

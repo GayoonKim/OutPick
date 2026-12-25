@@ -2791,7 +2791,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func restoreMediaOutboxIfNeeded(room: ChatRoom) {
-        guard !mediaSessionInvalidated, !didRestoreMediaOutbox, isParticipantPreviewMode == false else { return }
+        guard !mediaSessionInvalidated, !didRestoreMediaOutbox, mediaRestoreTask == nil,
+              isParticipantPreviewMode == false else { return }
         didRestoreMediaOutbox = true
         mediaRestoreTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
