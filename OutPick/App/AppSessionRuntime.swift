@@ -101,19 +101,39 @@ final class AppSessionRuntime {
         await realtimeSocketService.resetMembership()
     }
 
-    func handleSceneDidBecomeActive() async {
-        await presenceManager.handleAppDidBecomeActive()
+    @discardableResult
+    func handleSceneDidBecomeActive() async -> Bool {
         let generation = sessionGeneration
+        if LoginManager.shared.hasAuthenticatedIdentity {
+            let status = await LoginManager.shared.recheckDeviceSession(uid: currentUserProvider.canonicalUserID)
+            guard generation == sessionGeneration, status == .active else { return false }
+        }
+        return await resumeConfirmedSession()
+    }
+
+    func resumeConfirmedSession() async -> Bool {
+        let generation = sessionGeneration
+        await presenceManager.handleAppDidBecomeActive()
+        guard generation == sessionGeneration else { return false }
         await reconnectSocketForForeground(generation: generation)
+        return generation == sessionGeneration
     }
 
     func handleSceneWillResignActive() async {
         await presenceManager.handleAppWillResignActive()
     }
 
-    func handleSceneDidEnterBackground() async {
-        await presenceManager.handleAppDidEnterBackground()
+    @discardableResult
+    func suspendForSessionEnd() async -> Bool {
+        sessionGeneration += 1
+        let generation = sessionGeneration
         await realtimeSocketService.suspendForBackground()
+        return generation == sessionGeneration
+    }
+
+    func handleSceneDidEnterBackground() async {
+        guard await suspendForSessionEnd() else { return }
+        await presenceManager.handleAppDidEnterBackground()
     }
 
     private func syncJoinedRooms(_ joinedSet: Set<String>) {

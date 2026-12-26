@@ -252,6 +252,31 @@ struct RealtimeChatIngressOrderingTests {
         await actor.finish()
     }
 
+    @Test func deliveryFailureRecoversLastMissingMessageWithoutNewIngress() async {
+        let loader = RealtimeGapRecoveryLoaderFake(messages: [makeMessage(seq: 101)])
+        let actor = makeActor(loader: loader, baselineSeq: 100)
+        await actor.recoverAfterDeliveryFailure()
+        var iterator = actor.messages.makeAsyncIterator()
+        let received = await iterator.next()
+        await actor.receive(makeMessage(seq: 101))
+        let snapshot = await actor.snapshot()
+        #expect(received?.seq == 101)
+        #expect(snapshot.lastReleasedSeq == 101)
+        #expect(snapshot.pendingCount == 0)
+        await actor.finish()
+    }
+
+    @Test func replacementSubscriptionAuditsSingleMissedMessage() async {
+        let loader = RealtimeGapRecoveryLoaderFake(messages: [makeMessage(seq: 101)])
+        let actor = makeActor(loader: loader, baselineSeq: 100)
+        await actor.start(auditingServer: true)
+        var iterator = actor.messages.makeAsyncIterator()
+        let received = await iterator.next()
+        #expect(received?.seq == 101)
+        #expect(await loader.requestedAfterSeqs == [100])
+        await actor.finish()
+    }
+
     @Test func rejoinAuditsAfterCheckpointWithoutKnownSocketGap() async {
         let loader = RealtimeGapRecoveryLoaderFake(messages: [makeMessage(seq: 101)])
         let actor = makeActor(loader: loader, baselineSeq: 100)

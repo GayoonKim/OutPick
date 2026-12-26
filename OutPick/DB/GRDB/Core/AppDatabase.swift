@@ -34,17 +34,22 @@ final class AppDatabase {
     func deleteAllUserSessionData() async throws {
         try await dbPool.write { db in
             try db.execute(sql: "DELETE FROM lookbookImportRequest")
-            try db.execute(sql: "DELETE FROM chatSearchSession")
-            try db.execute(sql: "DELETE FROM RoomProfileDisplayCache")
-            try db.execute(sql: "DELETE FROM LocalChatUser")
-            try db.execute(sql: "DELETE FROM chatOutgoingOutbox")
-            try db.execute(sql: "DELETE FROM chatDeletionCleanup")
-            try db.execute(sql: "DELETE FROM chatDeletionCursor")
-            try db.execute(sql: "DELETE FROM chatDeletedMessageMarker")
-            try db.execute(sql: "DELETE FROM imageIndex")
-            try db.execute(sql: "DELETE FROM videoIndex")
-            try db.execute(sql: "DELETE FROM chatMessageFTS")
-            try db.execute(sql: "DELETE FROM chatMessage")
+            try Self.clearChatData(db)
         }
+    }
+
+    static func clearChatData(_ db: Database) throws {
+        try db.execute(sql: "DELETE FROM chatSessionOwner")
+        try db.execute(sql: "DELETE FROM chatSearchSession")
+        try db.execute(sql: "DELETE FROM RoomProfileDisplayCache")
+        try db.execute(sql: "DELETE FROM LocalChatUser")
+        try db.execute(sql: "DELETE FROM chatOutgoingOutbox")
+        try db.execute(sql: "DELETE FROM chatDeletionCleanup")
+        try db.execute(sql: "DELETE FROM chatDeletionCursor")
+        try db.execute(sql: "DELETE FROM chatDeletedMessageMarker")
+        try db.execute(sql: "DELETE FROM imageIndex")
+        try db.execute(sql: "DELETE FROM videoIndex")
+        try db.execute(sql: "DELETE FROM chatMessageFTS")
+        try db.execute(sql: "DELETE FROM chatMessage")
     }
 }

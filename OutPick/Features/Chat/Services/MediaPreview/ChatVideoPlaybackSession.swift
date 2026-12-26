@@ -55,6 +55,11 @@ final class ChatExpiryVideoPlayer: AVPlayer {
 }
 
 @MainActor
+protocol ChatRoomMediaAccessControlling: AnyObject {
+    func setRoomMediaAccess(_ allowed: Bool)
+}
+
+@MainActor
 final class ChatVideoPlaybackSession {
     enum State: Equatable {
         case ready, refreshing, expired, closed
@@ -73,8 +78,10 @@ final class ChatVideoPlaybackSession {
     private var revision = UUID()
     private var subscriptions = Set<AnyCancellable>()
     private var statusObserver: NSKeyValueObservation?
+    private var resourceLoader: ChatVideoResourceLoader?
     private var position = CMTime.zero
     private var intendedRate: Float = 0
+    private(set) var roomMediaAccess = true
 
     init(asset: ChatVideoPlaybackAsset?, resolver: any ChatVideoPlaybackResolving, now: @escaping () -> Date = Date.init) {
         self.asset = asset
@@ -105,13 +112,22 @@ final class ChatVideoPlaybackSession {
         }
     }
 
-    var canSave: Bool { asset != nil && state != .expired && state != .closed && resolver.isSessionValid }
+    var canSave: Bool {
+        guard roomMediaAccess, asset != nil, state != .expired, state != .closed, resolver.isSessionValid else { return false }
+        if case .failed(let reason) = state, reason == .permissionDenied || reason == .unavailable { return false }
+        return true
+    }
 
     func start() { player.play() }
     func close() { stop(as: .closed) }
 
+    func setRoomMediaAccess(_ allowed: Bool) {
+        roomMediaAccess = allowed
+        onState?(state)
+    }
+
     func retry() {
-        guard case .failed(let error) = state,
+        guard roomMediaAccess, case .failed(let error) = state,
               error == .temporarilyUnavailable || error == .invalidResponse,
               validateMedia() else { return }
         beginRefresh()
@@ -135,7 +151,7 @@ final class ChatVideoPlaybackSession {
     }
 
     private func allowRate(_ rate: Float) -> Bool {
-        guard validateMedia() else { return false }
+        guard (roomMediaAccess || rate == 0), validateMedia() else { return false }
         intendedRate = rate
         if state == .refreshing { return false }
         if case .failed = state { return rate == 0 }
@@ -144,7 +160,7 @@ final class ChatVideoPlaybackSession {
     }
 
     private func allowSeek(_ time: CMTime) -> Bool {
-        guard validateMedia() else { return false }
+        guard roomMediaAccess, validateMedia() else { return false }
         if state == .refreshing { position = time; return false }
         if case .failed = state { position = time; return false }
         if isURLExpired {
@@ -192,7 +208,18 @@ final class ChatVideoPlaybackSession {
     }
 
     private func installItem(url: URL) {
-        let item = AVPlayerItem(url: url)
+        resourceLoader?.cancel()
+        resourceLoader = nil
+        let item: AVPlayerItem
+        if let client = asset?.readClient, let resource = asset?.resource {
+            let loader = ChatVideoResourceLoader(client: client, resource: resource)
+            let video = AVURLAsset(url: url)
+            video.resourceLoader.setDelegate(loader, queue: .main)
+            resourceLoader = loader
+            item = AVPlayerItem(asset: video)
+        } else {
+            item = AVPlayerItem(url: url)
+        }
         player.replaceCurrentItem(with: item)
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] _, _ in
             Task { @MainActor in
@@ -201,7 +228,10 @@ final class ChatVideoPlaybackSession {
                 case .readyToPlay:
                     if self.state == .refreshing { self.restorePosition() }
                 case .failed:
-                    if self.state == .ready, self.isURLExpired { self.beginRefresh() }
+                    if let reason = self.resourceLoader?.terminalError {
+                        if reason == .expired { self.stop(as: .expired) }
+                        else { self.fail(reason) }
+                    } else if self.state == .ready, self.isURLExpired { self.beginRefresh() }
                     else { self.fail(.temporarilyUnavailable) }
                 default: break
                 }
@@ -268,6 +298,8 @@ final class ChatVideoPlaybackSession {
         player.isRestoring = true
         player.pause()
         player.currentItem?.cancelPendingSeeks()
+        resourceLoader?.cancel()
+        resourceLoader = nil
         player.replaceCurrentItem(with: nil)
         player.isRestoring = false
         let lease = asset?.fileLease

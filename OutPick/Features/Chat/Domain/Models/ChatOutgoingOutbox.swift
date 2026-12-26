@@ -42,10 +42,14 @@ struct ChatOutgoingOutboxRecord: Codable, Equatable, Sendable {
     var terminalAt: Date? = nil
     var expiresAt: Date? = nil
     var sessionPayloadJSON: String? = nil
+    var sessionVersion: Int? = nil
 
     var requiresManualMediaRetryAfterRestore: Bool {
         switch stage {
-        case .needsUpload, .uploaded, .failed:
+        case .needsUpload:
+            // 예약 요청 직전에 저장한 식별자가 있으면 복귀 시 같은 요청의 상태부터 조회한다.
+            return sessionPayloadJSON == nil
+        case .uploaded, .failed:
             return true
         case .uploading, .queued, .processing, .sending, .canceled, .expired:
             return false

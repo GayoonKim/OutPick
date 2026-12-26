@@ -33,6 +33,27 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
     private let ownerAccountID: String
     private let expiryIndex: ChatMediaExpiryCacheIndex
     private let signedDownloads: ChatMediaSignedDownloadService?
+    private let resourceLock = NSLock()
+    private var resourceKeys: [String: Set<String>] = [:]
+
+    private func cacheKey(_ resource: ChatMediaCacheResource) -> String {
+        guard signedDownloads != nil, let values = resource.expiryIndexValues else { return resource.path }
+        return "chat-media/" + "\(ownerAccountID)\0\(resource.path)\0\(values.generation)".sha256()
+    }
+
+    private func recordKey(_ resource: ChatMediaCacheResource) -> String {
+        let key = cacheKey(resource)
+        resourceLock.lock()
+        defer { resourceLock.unlock() }
+        resourceKeys[resource.path, default: []].insert(key)
+        return key
+    }
+
+    private func removeKeys(for path: String) -> Set<String> {
+        resourceLock.lock()
+        defer { resourceLock.unlock() }
+        return resourceKeys.removeValue(forKey: path) ?? []
+    }
     private final class PipelineReference {
         weak var value: ImageCachePipeline?
         init(_ value: ImageCachePipeline) { self.value = value }
@@ -77,6 +98,7 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
     }
 
     func cachedMemoryImageImmediately(for resource: ChatMediaCacheResource) -> UIImage? {
+        guard signedDownloads?.validity.isValid != false else { return nil }
         guard resource.isAvailable(at: Date()) else {
             invalidateExpiredResource(resource)
             return nil
@@ -84,14 +106,15 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         guard !resource.path.isEmpty, isStoragePath(resource.path) else {
             return resource.isLocalFile ? loadLocalImage(from: resource.path) : nil
         }
-        return pipelines.remote.cachedMemoryImageImmediately(path: resource.path)
+        return pipelines.remote.cachedMemoryImageImmediately(path: recordKey(resource))
     }
 
     func prepareDiskImage(for resource: ChatMediaCacheResource) async {
         do {
             try await prepare(resource)
             guard isStoragePath(resource.path) else { return }
-            await pipelines.remote.prepareDiskImage(path: resource.path)
+            await pipelines.remote.prepareDiskImage(path: cacheKey(resource))
+            try await verifyCurrent(resource)
         } catch {
             if !resource.isAvailable(at: Date()) { await invalidate(resource) }
         }
@@ -107,7 +130,8 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         }
         if let local = loadLocalImage(from: resource.path) { return local }
         guard isStoragePath(resource.path) else { return nil }
-        let image = await pipelines.remote.cachedImage(path: resource.path)
+        let image = await pipelines.remote.cachedImage(path: cacheKey(resource))
+        do { try await verifyCurrent(resource) } catch { return nil }
         guard resource.isAvailable(at: Date()) else {
             await invalidate(resource)
             return nil
@@ -124,12 +148,21 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         if let local = loadLocalImage(from: resource.path) { return local }
         guard isStoragePath(resource.path) else { throw URLError(.badURL) }
         do {
+            let key = cacheKey(resource)
+            let groupedFetch: ImageCachePipeline.Fetcher?
+            if let signedDownloads, resource.path.hasSuffix("/thumbnail"), resource.expiryIndexValues != nil {
+                // 묶기 전에 개별 파일의 전송 슬롯을 잡으면 한 화면이 여러 요청으로 나뉜다.
+                groupedFetch = { path, maxBytes in
+                    try await signedDownloads.data(path: path, maxBytes: min(maxBytes, 4 * 1024 * 1024))
+                }
+            } else {
+                groupedFetch = nil
+            }
             let image = try await pipelines.remote.loadImage(
-                path: resource.path,
-                maxBytes: maxBytes,
-                storePolicy: .memoryAndDisk,
-                priority: priority
+                path: key, maxBytes: maxBytes, storePolicy: .memoryAndDisk, priority: priority,
+                groupedFetch: groupedFetch
             )
+            try await verifyCurrent(resource)
             guard resource.isAvailable(at: Date()) else {
                 await invalidate(resource)
                 throw URLError(.resourceUnavailable)
@@ -146,10 +179,12 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         if let fileURL = resource.path.localFileURL {
             return try Data(contentsOf: fileURL, options: [.mappedIfSafe])
         }
-        let cacheKey = resource.path as NSString
+        let key = cacheKey(resource)
+        let cacheKey = key as NSString
         if let cached = Self.imageDataCache.object(forKey: cacheKey) {
             let data = cached as Data
             guard data.count <= maxBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            try await verifyCurrent(resource)
             guard resource.isAvailable(at: Date()) else {
                 await invalidate(resource)
                 throw URLError(.resourceUnavailable)
@@ -157,13 +192,14 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
             return data
         }
         guard isStoragePath(resource.path) else { throw URLError(.badURL) }
-        let data = try await fetchData(path: resource.path, maxBytes: maxBytes)
+        let data = try await fetchData(path: key, maxBytes: maxBytes)
+        try await verifyCurrent(resource)
         guard resource.isAvailable(at: Date()) else {
             await invalidate(resource)
             throw URLError(.resourceUnavailable)
         }
         Self.imageDataCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
-        Self.rememberImageDataPath(resource.path)
+        Self.rememberImageDataPath(key)
         return data
     }
 
@@ -180,10 +216,19 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
         guard let local = loadLocalImage(from: localPath),
               let data = local.jpegData(compressionQuality: 0.7) else { return }
         do {
-            try await pipelines.remote.storeImageData(data, path: resource.path)
+            try await pipelines.remote.storeImageData(data, path: cacheKey(resource))
+            try await verifyCurrent(resource)
             if !resource.isAvailable(at: Date()) { await invalidate(resource); return }
             outcome = "returned"
         } catch { outcome = Task.isCancelled || error is CancellationError ? "cancelled" : "failed" }
+    }
+
+    static func clearAccountCaches() async {
+        for pipeline in currentPipelines() { await pipeline.removeAllCachedImages() }
+        await sharedPipelines.outgoingPreview.removeAllCachedImages()
+        resetImageDataPaths()
+        imageDataCache.removeAllObjects()
+        await ChatOriginalFileStore.shared.clearAccountCache()
     }
 
     static func removeExpiredCacheEntries(at now: Date) async {
@@ -219,27 +264,40 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
     }
 
     private func prepare(_ resource: ChatMediaCacheResource) async throws {
+        guard signedDownloads?.validity.isValid != false else { throw CancellationError() }
         guard resource.isAvailable(at: Date()) else { throw URLError(.resourceUnavailable) }
         guard case .attachment = resource.scope else { return }
-        try await expiryIndex.register(resource: resource, accountID: ownerAccountID)
+        let key = recordKey(resource)
+        try await expiryIndex.register(resource: resource, accountID: ownerAccountID, imageCachePath: key)
         if let values = resource.expiryIndexValues {
             await signedDownloads?.register(ChatOriginalResource(path: resource.path, version: values.generation,
-                mediaExpiresAt: values.mediaExpiresAt))
+                mediaExpiresAt: values.mediaExpiresAt), cachePath: key)
         }
-        Self.rememberImageDataPath(resource.path)
+        try await verifyCurrent(resource)
+        Self.rememberImageDataPath(key)
+    }
+
+    private func verifyCurrent(_ resource: ChatMediaCacheResource) async throws {
+        guard let signedDownloads, let values = resource.expiryIndexValues else { return }
+        do {
+            try await signedDownloads.validate(.init(path: resource.path, version: values.generation,
+                                                     mediaExpiresAt: values.mediaExpiresAt))
+        } catch {
+            guard !Task.isCancelled || !signedDownloads.validity.isValid else { throw error }
+            let key = cacheKey(resource)
+            await pipelines.remote.removeImage(path: key)
+            Self.removeImageData(path: key)
+            throw error
+        }
     }
 
     private func invalidateExpiredResource(_ resource: ChatMediaCacheResource) {
-        Self.removeImageData(path: resource.path)
+        Self.removeImageData(path: cacheKey(resource))
         Task { await invalidate(resource) }
     }
 
     private func invalidate(_ resource: ChatMediaCacheResource) async {
-        await signedDownloads?.remove(path: resource.path)
-        Self.removeImageData(path: resource.path)
-        if isStoragePath(resource.path) {
-            await pipelines.remote.removeImage(path: resource.path)
-        }
+        await removeCachedImage(for: resource.path)
         if case .attachment = resource.scope {
             _ = await ChatOriginalFileStore.shared.removeExpired(at: Date())
         }
@@ -407,8 +465,12 @@ final class ChatAttachmentImageService: ChatAttachmentImageLoading {
 
     func removeCachedImage(for path: String) async {
         await signedDownloads?.remove(path: path)
-        Self.removeImageData(path: path)
-        await pipelines.remote.removeImage(path: path)
+        for key in removeKeys(for: path).union([path]) {
+            Self.removeImageData(path: key)
+            await pipelines.remote.removeImage(path: key)
+        }
+        let identities = await expiryIndex.imageIdentities(path: path, accountID: ownerAccountID)
+        if !identities.isEmpty { _ = await pipelines.remote.removeExpiredCacheIdentities(identities) }
     }
 
     private func isStoragePath(_ path: String) -> Bool {

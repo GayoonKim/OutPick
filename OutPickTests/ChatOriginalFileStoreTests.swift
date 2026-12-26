@@ -57,6 +57,22 @@ struct ChatOriginalFileStoreTests {
         await lease.release()
     }
 
+    @Test func accountSwitchAllowsFreshDownloadWhenReturningToSameAccount() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let saved = try await f.load()
+        await saved.release()
+        await f.store.clearAccountCache()
+        let same = f.makeService(account: "A")
+        #expect(try await same.cachedOriginal(f.resource) == nil)
+        let fresh = Task { try await same.acquireOriginal(f.resource, purpose: .viewing) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await fresh.value
+        #expect(lease.isValid)
+        await lease.release()
+    }
+
     @Test func logoutRejectsLateSuccessButReusesCompletedCacheForSameAccount() async throws {
         let f = try Fixture()
         defer { f.clean() }
@@ -97,6 +113,25 @@ struct ChatOriginalFileStoreTests {
         #expect(await f.store.usage().cachedBytes == 0)
         do { _ = try await f.service.acquireOriginal(newer, purpose: .viewing); Issue.record("삭제 원본 재요청 허용") }
         catch is CancellationError {} catch { Issue.record("예상하지 못한 오류: \(error)") }
+    }
+
+    @Test func serverRestoresOnlyConfirmedGenerationAfterHide() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let old = try await f.load()
+        await f.service.removeOriginal(path: f.resource.path)
+        let restored = ChatOriginalResource(path: f.resource.path, version: "restored", mediaExpiresAt: Date().addingTimeInterval(600))
+        await f.service.confirmVisible(restored)
+        #expect(!old.isValid)
+        await old.release()
+        do { _ = try await f.service.cachedOriginal(f.resource); Issue.record("이전 세대 허용") }
+        catch is CancellationError {}
+        let task = Task { try await f.service.acquireOriginal(restored, purpose: .viewing) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await task.value
+        #expect(lease.isValid)
+        await lease.release()
     }
 
     @Test func pinnedFileSurvivesPressureAndOverflowFileDisappearsAfterLastLease() async throws {

@@ -33,6 +33,34 @@ struct ChatRoomSettingMediaItem: Hashable {
         "\(messageID)#\(idx)"
     }
 
+    static func fromIndex(_ entry: ChatRoomMediaIndexEntry) -> ChatRoomSettingMediaItem {
+        ChatRoomSettingMediaItem(
+            messageID: entry.messageID,
+            senderUID: entry.senderUID,
+            idx: entry.idx,
+            hash: entry.hash,
+            thumbKey: entry.thumbKey,
+            originalKey: entry.originalKey,
+            thumbURL: entry.thumbResourcePath,
+            originalURL: entry.originalResourcePath,
+            generationThumb: entry.generationThumb,
+            generationOriginal: entry.generationOriginal,
+            localThumb: nil,
+            sentAt: entry.sentAt,
+            mediaExpiresAt: entry.mediaExpiresAt,
+            isVideo: entry.type == .video,
+            attachmentID: entry.attachmentID
+        )
+    }
+
+    func confirmed(in entries: [ChatRoomMediaIndexEntry]) -> ChatRoomSettingMediaItem? {
+        guard let entry = entries.first(where: {
+            $0.messageID == messageID && $0.attachmentID == attachmentID && $0.idx == idx &&
+                $0.type == (isVideo ? .video : .image)
+        }), !entry.isDeleted, let expiry = entry.mediaExpiresAt, expiry > Date() else { return nil }
+        return Self.fromIndex(entry)
+    }
+
     var cursor: ChatRoomMediaIndexCursor {
         ChatRoomMediaIndexCursor(sentAt: sentAt, messageID: messageID, idx: idx)
     }

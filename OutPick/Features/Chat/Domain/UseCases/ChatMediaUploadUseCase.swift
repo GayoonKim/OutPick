@@ -12,6 +12,7 @@ enum ChatMediaUploadError: Error {
     case invalidUploadContract
     case uploadRetryLimitExceeded
     case uploadIncomplete
+    case confirmationPending
 }
 
 protocol ChatMediaUploadUseCaseProtocol {
@@ -312,6 +313,9 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 onProgress: onProgress
             )
             return result
+        } catch is CancellationError {
+            await finishVideoUploadTurn(uploadID: uploadID)
+            throw CancellationError()
         } catch {
             throw error
         }
@@ -347,61 +351,43 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         clientMutationID: String
     ) async -> ChatMediaRestoreReconciliationResult {
         var retryIndex = 0
-        while true {
+        while !Task.isCancelled {
             do {
                 let snapshot = try await sendingRepository.mediaProcessingStatus(
                     roomID: roomID,
                     uploadID: uploadID,
                     clientMutationID: clientMutationID
                 )
+                guard !Task.isCancelled else { return .awaitingConfirmation }
                 switch snapshot.processingStatus {
                 case .queued, .processing, .ready:
                     return .resume(snapshot)
                 case .failed, .canceled, .expired:
                     return .manualRetry
                 case .uploading:
+                    if retryIndex == restoreStatusRetryDelays.count { return .resumeUpload }
                     break
                 }
             } catch {
-                // 재실행 복원에서는 파일을 자동 재업로드하지 않고 status만 제한적으로 재확인한다.
+                guard !Task.isCancelled else { return .awaitingConfirmation }
+                // 명시적인 미예약 응답일 때만 같은 uploadID와 clientMutationID로 예약한다.
+                if (error as NSError).userInfo["serverErrorCode"] as? String == "media_reservation_not_found" {
+                    return .resumeUpload
+                }
             }
 
             guard retryIndex < restoreStatusRetryDelays.count else {
-                return await resolveRestoredUploadAfterStatusRetries(
-                    roomID: roomID,
-                    uploadID: uploadID,
-                    clientMutationID: clientMutationID
-                )
+                return .awaitingConfirmation
             }
             let delay = restoreStatusRetryDelays[retryIndex]
             retryIndex += 1
             do {
                 try await sleep(delay)
-                try Task.checkCancellation()
             } catch {
-                return .manualRetry
+                return .awaitingConfirmation
             }
         }
-    }
-
-    private func resolveRestoredUploadAfterStatusRetries(
-        roomID: String,
-        uploadID: String,
-        clientMutationID: String
-    ) async -> ChatMediaRestoreReconciliationResult {
-        guard let snapshot = try? await sendingRepository.cancelMediaUpload(
-            roomID: roomID,
-            uploadID: uploadID,
-            clientMutationID: clientMutationID
-        ) else {
-            return .manualRetry
-        }
-        switch snapshot.processingStatus {
-        case .queued, .processing, .ready:
-            return .resume(snapshot)
-        case .uploading, .failed, .canceled, .expired:
-            return .manualRetry
-        }
+        return .awaitingConfirmation
     }
 
     private func enqueueProcessing(
@@ -439,8 +425,13 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 retryIndex += 1
                 try await sleep(delay)
                 try Task.checkCancellation()
+            } catch DeviceSessionError.sessionUnavailable {
+                throw ChatMediaUploadError.confirmationPending
+            } catch where ChatMediaTransportFailurePolicy.isTransient(error) {
+                throw ChatMediaUploadError.confirmationPending
             }
         }
+        try Task.checkCancellation()
         await onReservation(reservation)
         #if DEBUG
         print("[MediaQA] event=batch_reserved messageID=\(uploadID) uptime=\(ProcessInfo.processInfo.systemUptime)")
@@ -475,8 +466,10 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                                     throw ChatMediaUploadError.invalidUploadContract
                                 }
                                 _ = try await foregroundUploader.upload(source: source, target: target) { value in
+                                    guard !Task.isCancelled else { return }
                                     progress.update(index: index, fraction: value)
                                 }
+                                try Task.checkCancellation()
                                 progress.update(index: index, fraction: 1)
                             }
                         }
@@ -490,6 +483,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                     lastUploadError = error
                     // 진행 중 PUT이 모두 종료된 뒤 finalize로 응답 유실/실제 누락을 구분한다.
                 }
+                try Task.checkCancellation()
                 do {
                     #if DEBUG
                     print("[MediaQA] event=batch_finalize_started messageID=\(uploadID) uptime=\(ProcessInfo.processInfo.systemUptime)")
@@ -500,6 +494,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                         clientMutationID: clientMutationID,
                         kind: kind
                     ) }
+                    try Task.checkCancellation()
                     onProgress(1)
                     return snapshot
                 } catch ChatMediaUploadError.uploadIncomplete {
@@ -512,15 +507,20 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 ) }
             }
         } catch {
+            try Task.checkCancellation()
             // 예약 이후의 로컬/전송 실패는 server slot과 source를 즉시 정리한다.
             // cancel/ready 경합에서 ready가 이기면 실패 버블로 만들지 않고 그대로 수렴한다.
-            if let canceled = try? await sendingRepository.cancelMediaUpload(
+            let canceled = try? await sendingRepository.cancelMediaUpload(
                 roomID: roomID,
                 uploadID: uploadID,
                 clientMutationID: clientMutationID
-            ), canceled.processingStatus == .ready {
-                return canceled
+            )
+            try Task.checkCancellation()
+            guard let canceled else {
+                // 게시와 취소 모두 응답을 잃으면 서버가 확정한 결과를 먼저 확인한다.
+                throw ChatMediaUploadError.confirmationPending
             }
+            if canceled.processingStatus == .ready { return canceled }
             throw error
         }
     }
@@ -541,8 +541,13 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         var attempt = 0
         while true {
             try Task.checkCancellation()
-            do { return try await operation() }
+            do {
+                let result = try await operation()
+                try Task.checkCancellation()
+                return result
+            }
             catch {
+                try Task.checkCancellation()
                 guard ChatMediaTransportFailurePolicy.isTransient(error), attempt < 2 else { throw error }
                 attempt += 1
                 try await sleep(UInt64(attempt))

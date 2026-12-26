@@ -2,6 +2,11 @@ import Foundation
 
 protocol ChatDeletionMediaCleaning {
     func clean(_ item: ChatDeletionCleanupItem) async throws
+    func confirmVisible(_ resource: ChatOriginalResource) async
+}
+
+extension ChatDeletionMediaCleaning {
+    func confirmVisible(_ resource: ChatOriginalResource) async {}
 }
 
 final class DefaultChatDeletionMediaCleaner: ChatDeletionMediaCleaning {
@@ -10,19 +15,28 @@ final class DefaultChatDeletionMediaCleaner: ChatDeletionMediaCleaning {
     private let storageURLResolver: ChatStorageURLResolving
     private let fileManager: FileManager
     private let originalFiles: (any ChatOriginalFileLoading)?
+    private let signedDownloads: ChatMediaSignedDownloadService?
 
     init(
         imageLoader: ChatAttachmentImageLoading,
         videoDiskCache: ChatVideoDiskCaching,
         storageURLResolver: ChatStorageURLResolving,
         fileManager: FileManager = .default,
-        originalFiles: (any ChatOriginalFileLoading)? = nil
+        originalFiles: (any ChatOriginalFileLoading)? = nil,
+        signedDownloads: ChatMediaSignedDownloadService? = nil
     ) {
         self.imageLoader = imageLoader
         self.videoDiskCache = videoDiskCache
         self.storageURLResolver = storageURLResolver
         self.fileManager = fileManager
         self.originalFiles = originalFiles
+        self.signedDownloads = signedDownloads
+    }
+
+    func confirmVisible(_ resource: ChatOriginalResource) async {
+        await originalFiles?.confirmVisible(resource)
+        await signedDownloads?.confirmVisible(resource)
+        if resource.isVideo { await storageURLResolver.confirmVisible(resource) }
     }
 
     func clean(_ item: ChatDeletionCleanupItem) async throws {
@@ -33,6 +47,7 @@ final class DefaultChatDeletionMediaCleaner: ChatDeletionMediaCleaning {
             await storageURLResolver.removeCachedURL(for: item.path)
         case .video:
             await originalFiles?.removeOriginal(path: item.path)
+            await signedDownloads?.remove(path: item.path)
             await videoDiskCache.remove(forKey: item.path)
             await storageURLResolver.removeCachedURL(for: item.path)
         case .localFile:

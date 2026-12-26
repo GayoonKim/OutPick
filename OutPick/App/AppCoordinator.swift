@@ -5,6 +5,7 @@
 //  Created by 김가윤 on 2/3/26.
 //
 
+import Combine
 import UIKit
 import FirebaseAuth
 
@@ -27,13 +28,23 @@ final class AppCoordinator {
     private let realtimeSocketService: RealtimeSocketService
     private let avatarImageManager: AvatarImageManaging
     private let appSessionRuntime: AppSessionRuntime
+    private var logoutRouteID: UUID?
+    private var logoutCheckID: UUID?
+    private var logoutReconnect: AnyCancellable?
+    private weak var logoutRetryAlert: UIAlertController?
+    private let network = NWPathNetworkStatusProvider()
+    private var reconnectObserver: AnyCancellable?
+    private var needsForegroundRecovery = false
+    private var sceneGeneration = 0
     private let chatPersistence: ChatPersistenceProvider
+    private var localChatSession: ChatLocalSession?
     private let rolloutDecisionUseCase: LoadAppRolloutDecisionUseCase
     private let appFeatureGateStore: AppFeatureGateStore
     private let userBlockVisibilityStore: UserBlockVisibilityStore
     private let userBlockSessionController: UserBlockSessionController
     private let userBlockRepository: any UserBlockRepositoryProtocol
     private var sessionResetTask: Task<Void, Never>?
+    private var authenticatedRouteID = UUID()
     private var hasCompletedInitialRolloutCheck = false
     
     private var profileCoordinator: ProfileCoordinator?
@@ -118,6 +129,23 @@ final class AppCoordinator {
         self.userBlockRepository = userBlockRepository
         self.window.backgroundColor = OutPickTheme.ColorToken.backgroundBase
         Self.activeCoordinator = self
+        network.startMonitoring()
+        reconnectObserver = network.statusPublisher.map(\.isOnline).removeDuplicates()
+            .receive(on: DispatchQueue.main).sink { [weak self] online in
+                Task { @MainActor in
+                    guard let self, self.logoutRouteID == nil else { return }
+                    if !online {
+                        guard self.localChatSession != nil else { return }
+                        self.sceneGeneration += 1
+                        self.needsForegroundRecovery = true
+                        self.chatContainer?.pauseForNetworkLoss()
+                        return
+                    }
+                    guard self.needsForegroundRecovery else { return }
+                    self.chatContainer?.beginMediaReconnection()
+                    await self.resumeForegroundSession()
+                }
+            }
     }
 
     @MainActor
@@ -170,6 +198,44 @@ final class AppCoordinator {
     }
 
     private func installForceLogoutHandler() {
+        LoginManager.shared.onNewDeviceLogin = { [weak self] _ in
+            guard let self, let sessions = LoginManager.shared.deviceSessions,
+                  let presenter = AlertManager.topViewController(base: self.window.rootViewController) else { return }
+            let alert = UIAlertController(
+                title: "새 기기에서 로그인했어요",
+                message: "본인이 아니라면 로그인한 기기 목록에서 해당 기기를 로그아웃해 주세요.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "닫기", style: .cancel))
+            alert.addAction(UIAlertAction(title: "기기 목록", style: .default) { [weak self] _ in
+                guard let self, let current = self.window.rootViewController else { return }
+                MyPageCoordinator.showDevices(from: current, sessions: sessions)
+            })
+            presenter.present(alert, animated: true)
+        }
+        LoginManager.shared.onDeviceSessionUnconfirmed = { [weak self] in
+            guard let self, self.localChatSession != nil, self.logoutRouteID == nil else { return }
+            self.needsForegroundRecovery = true
+            self.chatContainer?.pauseMediaForSessionCheck()
+            let generation = self.sceneGeneration
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.sceneGeneration, self.needsForegroundRecovery,
+                      self.network.currentStatus.isOnline else { return }
+                await self.resumeForegroundSession()
+            }
+        }
+        LoginManager.shared.onDeviceSessionReplaced = { [weak self] in
+            guard let self else { return }
+            chatContainer?.invalidateMessageCacheSession()
+            if localChatSession == nil {
+                let account = LoginManager.shared.canonicalUserID
+                let previous = sessionResetTask
+                sessionResetTask = Task { [weak self] in
+                    await previous?.value
+                    try? await self?.chatPersistence.outboxStore.endStoredSession(accountID: account)
+                }
+            }
+        }
         // 강제 로그아웃 이벤트는 콜백으로 수신해 루트 라우팅을 변경
         LoginManager.shared.onForceLogout = { [weak self] in
             guard let self else { return }
@@ -184,19 +250,44 @@ final class AppCoordinator {
     }
 
     private func routeAfterAuthenticated() async {
+        let routeID = UUID()
+        authenticatedRouteID = routeID
         print("[AppCoordinator] routeAfterAuthenticated identity=\(LoginManager.shared.canonicalUserID)")
         await sessionResetTask?.value
+        guard routeID == authenticatedRouteID else { return }
         sessionResetTask = nil
+        isShowingLogin = false
+        installForceLogoutHandler()
+        let status = await LoginManager.shared.recheckDeviceSession(uid: LoginManager.shared.canonicalUserID)
+        guard routeID == authenticatedRouteID else { return }
+        if status == .deletionPending, let user = LoginManager.shared.authenticatedUser {
+            showDeletionPending(receipt: try? loadAccountDeletionStatusUseCase.storedReceipt(),
+                                expectedUser: user, provider: user.provider)
+            return
+        }
+        if status == .unavailable {
+            await MainActor.run { self.showAuthenticatedBootstrapFailure() }
+            return
+        }
+        guard status == .active else { return }
         await MainActor.run { self.setRoot(BootLoadingViewController(), animated: false) }
 
         do {
             let userID = try await LoginManager.shared.ensureUserDocumentID()
+            guard routeID == authenticatedRouteID else { return }
+            if let version = LoginManager.shared.activeSessionVersion, LoginManager.shared.deviceSessions != nil {
+                let session = ChatLocalSession(accountID: userID, version: version)
+                try await chatPersistence.outboxStore.activate(session)
+                guard routeID == authenticatedRouteID else { return }
+                localChatSession = session
+            }
             await avatarImageManager.transitionAvatarSession(to: userID)
             let outcome = try await loadCurrentUserBootstrapUseCase.execute(userID: userID)
 
             if outcome.canEnterUserGeneratedContent {
                 try await userBlockSessionController.bootstrap(userID: userID)
             }
+            guard routeID == authenticatedRouteID else { return }
 
             switch outcome {
             case .ready(let account, let publicProfile):
@@ -211,11 +302,12 @@ final class AppCoordinator {
             }
 
             // 새 기기 로그인 = 기존 기기 로그아웃 정책 시작점
-            do {
-                try await LoginManager.shared.updateLogDevID()
-            }
-            catch {
-                print("updateLogDevID 실패: \(error)")
+            if !DeviceSessionClient.isEnabled {
+                do {
+                    try await LoginManager.shared.updateLogDevID()
+                } catch {
+                    print("updateLogDevID 실패: \(error)")
+                }
             }
 
             do {
@@ -227,6 +319,7 @@ final class AppCoordinator {
                 print("bootstrapAfterLogin 실패: \(error)")
             }
 
+            guard routeID == authenticatedRouteID else { return }
             await MainActor.run { self.showMainTab() }
 
             case .restricted(let state, let account, let publicProfile):
@@ -271,15 +364,117 @@ final class AppCoordinator {
                 }
             }
         } catch {
+            guard routeID == authenticatedRouteID else { return }
             print("[AppCoordinator] bootstrap failed. error=\(error)")
             await MainActor.run { self.showAuthenticatedBootstrapFailure() }
         }
     }
 
     @MainActor
-    func routeToLoginAfterLogout() {
-        guard let scene = window.windowScene ?? currentWindowScene else { return }
-        showLogin(windowScene: scene)
+    func requestLogout() {
+        guard logoutRouteID == nil else { return }
+        guard network.currentStatus.isOnline else {
+            showLogoutFailure()
+            return
+        }
+        installForceLogoutHandler()
+        guard let sessions = LoginManager.shared.deviceSessions else {
+            LoginManager.shared.logout()
+            return
+        }
+        let routeID = authenticatedRouteID
+        logoutRouteID = routeID
+        sceneGeneration += 1
+        needsForegroundRecovery = false
+        window.rootViewController?.view.isUserInteractionEnabled = false
+        chatContainer?.pauseMediaForSessionCheck()
+        Task { [weak self] in
+            guard let self else { return }
+            await appSessionRuntime.suspendForSessionEnd()
+            guard routeID == authenticatedRouteID else { return }
+            let status = await sessions.finishLocalLogout()
+            guard routeID == authenticatedRouteID else { return }
+            // 종료 요청 전에 시작한 조회가 뒤늦게 도착해도 송수신을 재개하지 않는다.
+            LoginManager.shared.invalidateSessionChecks()
+            if status == .unavailable {
+                logoutReconnect = network.statusPublisher.map(\.isOnline).removeDuplicates()
+                    .dropFirst().filter { $0 }.sink { [weak self] _ in
+                        Task { @MainActor in await self?.resolvePendingLogout() }
+                    }
+                showPendingLogoutRetry()
+            } else {
+                await finishLogout(status)
+            }
+        }
+    }
+
+    private func resolvePendingLogout() async {
+        guard let routeID = logoutRouteID, routeID == authenticatedRouteID,
+              logoutReconnect != nil, logoutCheckID == nil else { return }
+        // 네트워크 복구, 직접 재시도와 전면 복귀가 겹쳐도 현재 종료 요청만 재확인한다.
+        let checkID = UUID()
+        logoutCheckID = checkID
+        let status = await LoginManager.shared.recheckDeviceSession(uid: LoginManager.shared.canonicalUserID)
+        guard logoutCheckID == checkID, logoutRouteID == routeID, routeID == authenticatedRouteID else { return }
+        logoutCheckID = nil
+        if status == .unavailable {
+            showPendingLogoutRetry()
+            return
+        }
+        await finishLogout(status)
+    }
+
+    private func finishLogout(_ status: DeviceSessionClient.Status) async {
+        logoutCheckID = nil
+        logoutReconnect = nil
+        logoutRouteID = nil
+        window.rootViewController?.view.isUserInteractionEnabled = true
+        let retryAlert = logoutRetryAlert
+        logoutRetryAlert = nil
+        guard status == .active, window.windowScene?.activationState == .foregroundActive else {
+            retryAlert?.dismiss(animated: false)
+            if status == .ended, LoginManager.shared.hasAuthenticatedIdentity { LoginManager.shared.logout() }
+            return
+        }
+        await resumeAfterFailedLogout(dismissing: retryAlert)
+    }
+
+    func resumeAfterFailedLogout(dismissing retryAlert: UIAlertController?) async {
+        let routeID = authenticatedRouteID
+        let generation = sceneGeneration
+        async let dismissal: Void = dismissLogoutRetryAlert(retryAlert)
+        await resumeForegroundSession(confirmed: true)
+        await dismissal
+        guard routeID == authenticatedRouteID, generation == sceneGeneration, logoutRouteID == nil,
+              !isShowingLogin, window.windowScene?.activationState == .foregroundActive else { return }
+        showLogoutFailure()
+    }
+
+    private func dismissLogoutRetryAlert(_ retryAlert: UIAlertController?) async {
+        guard let retryAlert else { return }
+        // 닫히는 안내창이 새 안내의 표시 대상으로 선택되지 않도록 완료를 기다린다.
+        await withCheckedContinuation { continuation in
+            retryAlert.dismiss(animated: false) { continuation.resume() }
+        }
+    }
+
+    private func showLogoutFailure() {
+        guard let presenter = AlertManager.topViewController(base: window.rootViewController) else { return }
+        AlertManager.showAlertNoHandler(title: "로그아웃 실패",
+            message: "로그아웃하지 못했어요. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.", viewController: presenter)
+    }
+
+    private func showPendingLogoutRetry() {
+        guard let presenter = AlertManager.topViewController(base: window.rootViewController),
+              presenter !== logoutRetryAlert else { return }
+        let alert = UIAlertController(title: "로그아웃 상태 확인",
+            message: "인터넷 연결을 확인한 뒤 다시 시도해 주세요.", preferredStyle: .alert)
+        logoutRetryAlert = alert
+        alert.addAction(UIAlertAction(title: "다시 시도", style: .default) { [weak self] _ in
+            self?.logoutRetryAlert = nil
+            Task { @MainActor in await self?.resolvePendingLogout() }
+        })
+        presenter.present(alert, animated: true)
     }
 
     @MainActor
@@ -295,18 +490,30 @@ final class AppCoordinator {
 
     @MainActor
     private func showLogin(windowScene: UIWindowScene) {
+        logoutCheckID = nil
+        logoutRouteID = nil
+        logoutReconnect = nil
+        window.rootViewController?.view.isUserInteractionEnabled = true
+        needsForegroundRecovery = false
+        authenticatedRouteID = UUID()
         self.joinedRoomsStore.clear()
         self.appSessionRuntime.clearJoinedRooms()
         self.currentUserSessionStore.clear()
         self.currentUserStylePreferenceStore.clear()
         self.userBlockSessionController.stop()
 
+        let closingSession = localChatSession
+        localChatSession = nil
         let previousReset = sessionResetTask
         sessionResetTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await previousReset?.value
             await self.avatarImageManager.transitionAvatarSession(to: nil)
             await self.appSessionRuntime.stopAuthenticatedSession()
+            if let closingSession {
+                // 정리를 끝내지 못하면 다음 세션 활성화 시 같은 작업을 다시 수행한다.
+                try? await self.chatPersistence.outboxStore.end(closingSession)
+            }
         }
 
         self.profileCoordinator = nil
@@ -317,6 +524,8 @@ final class AppCoordinator {
         // 로그인 화면으로 들어갈 땐 강제로그아웃 콜백을 해제해도 됨(이미 로그아웃 상태/또는 루트가 로그인)
         // 중복 라우팅(콜백 재호출) 방지 목적
         LoginManager.shared.onForceLogout = nil
+        LoginManager.shared.onDeviceSessionReplaced = nil
+        LoginManager.shared.onNewDeviceLogin = nil
 
         // 이미 로그인 화면이면 또 갈 필요 없음
         if isShowingLogin { return }
@@ -326,6 +535,7 @@ final class AppCoordinator {
 
         let loginVC = LoginCompositionRoot.makeLoginViewController(
             authRepository: socialAuthRepository,
+            sessionExitNotice: LoginManager.shared.takeSessionExitNotice(),
             onLoginSuccess: { [weak self] authenticatedUser in
                 guard let self else { return }
                 LoginManager.shared.setAuthenticatedUser(authenticatedUser)
@@ -378,6 +588,7 @@ final class AppCoordinator {
 
     @MainActor
     private func showProfileFlow(userID: String) {
+        let routeID = authenticatedRouteID
         print("[AppCoordinator] showProfileFlow")
         isShowingLogin = false
         installForceLogoutHandler()
@@ -393,16 +604,14 @@ final class AppCoordinator {
             checkNicknameAvailabilityUseCase: checkNicknameAvailabilityUseCase,
             completeOnboardingUseCase: completeOnboardingUseCase,
             onCompleted: { [weak self] outcome in
-                guard let self else { return }
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    guard let self, routeID == self.authenticatedRouteID,
+                          LoginManager.shared.hasAuthenticatedIdentity else { return }
                     self.currentUserSessionStore.replaceProfile(outcome.publicProfile)
                     self.currentUserStylePreferenceStore.replace(
                         selectedMoodIDs: outcome.account.selectedMoodIDs
                     )
                     _ = self.ensureChatContainer()
-                }
-                Task { [weak self] in
-                    guard let self else { return }
                     do {
                         try await LoginManager.shared.bootstrapAfterLogin(
                             joinedRoomsStore: self.joinedRoomsStore,
@@ -411,12 +620,12 @@ final class AppCoordinator {
                     } catch {
                         print("bootstrapAfterLogin 실패(프로필 완료): \(error)")
                     }
-                    await MainActor.run {
-                        self.prewarmLookbookHome()
-                        self.showMainTab()  // 완료 후 메인 탭으로
-                        if outcome.avatarUploadFailed {
-                            self.showAvatarUploadWarning()
-                        }
+                    guard routeID == self.authenticatedRouteID,
+                          LoginManager.shared.hasAuthenticatedIdentity else { return }
+                    self.prewarmLookbookHome()
+                    self.showMainTab()
+                    if outcome.avatarUploadFailed {
+                        self.showAvatarUploadWarning()
                     }
                 }
             }
@@ -458,6 +667,7 @@ final class AppCoordinator {
     @MainActor
     private func showModerationNotice(_ state: CurrentUserModerationState) {
         clearAuthenticatedRuntimeForDeletionPending()
+        installForceLogoutHandler()
         let navigationController = UINavigationController()
         let notice = ModerationNoticeViewController(
             state: state,
@@ -481,8 +691,7 @@ final class AppCoordinator {
                 )
             },
             onLogout: { [weak self] in
-                LoginManager.shared.logout()
-                self?.routeToLoginAfterLogout()
+                self?.requestLogout()
             }
         )
         navigationController.setViewControllers([notice], animated: false)
@@ -521,6 +730,8 @@ final class AppCoordinator {
     }
 
     private func clearAuthenticatedRuntimeForDeletionPending() {
+        authenticatedRouteID = UUID()
+        localChatSession = nil
         joinedRoomsStore.clear()
         appSessionRuntime.clearJoinedRooms()
         currentUserSessionStore.clear()
@@ -635,11 +846,12 @@ final class AppCoordinator {
         chatContainer?.invalidateMessageCacheSession()
 
         let created = ChatContainer(
-            persistence: chatPersistence,
+            persistence: localChatSession.map { chatPersistence.forSession($0) } ?? chatPersistence,
             publicProfileRepository: publicProfileRepository,
             joinedRoomsStore: joinedRoomsStore,
             joinedRoomsRuntime: appSessionRuntime,
             currentUserProvider: currentUserProvider,
+            networkStatusProvider: network,
             realtimeSocketService: realtimeSocketService,
             avatarImageManager: avatarImageManager,
             featureGate: appFeatureGateStore,
@@ -679,11 +891,56 @@ final class AppCoordinator {
 
     @MainActor
     func handleSceneDidBecomeActive() async {
+        sceneGeneration += 1
+        let generation = sceneGeneration
         await ChatAttachmentImageService.removeExpiredCacheEntries(at: Date())
-        guard hasCompletedInitialRolloutCheck else { return }
-        guard await applyCurrentRolloutDecision() else { return }
-        await appSessionRuntime.handleSceneDidBecomeActive()
+        guard generation == sceneGeneration, hasCompletedInitialRolloutCheck else { return }
+        guard await applyCurrentRolloutDecision(), generation == sceneGeneration else { return }
+        if logoutRouteID != nil {
+            await resolvePendingLogout()
+            return
+        }
+        await resumeForegroundSession()
+    }
+
+    private func resumeForegroundSession(confirmed: Bool = false) async {
+        let routeID = authenticatedRouteID
+        let generation = sceneGeneration
+        guard logoutRouteID == nil, window.windowScene?.activationState == .foregroundActive else { return }
+        if localChatSession != nil, !network.currentStatus.isOnline {
+            needsForegroundRecovery = true
+            chatContainer?.pauseForNetworkLoss()
+            return
+        }
+        needsForegroundRecovery = false
+        let resumed = confirmed
+            ? await appSessionRuntime.resumeConfirmedSession()
+            : await appSessionRuntime.handleSceneDidBecomeActive()
+        guard generation == sceneGeneration, routeID == authenticatedRouteID, logoutRouteID == nil else { return }
+        guard resumed else {
+            needsForegroundRecovery = true
+            chatContainer?.mediaReconnectionFailed()
+            guard localChatSession != nil, network.currentStatus.isOnline else { return }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, self.sceneGeneration == generation, self.authenticatedRouteID == routeID,
+                      self.needsForegroundRecovery, self.network.currentStatus.isOnline, self.logoutRouteID == nil else { return }
+                self.chatContainer?.beginMediaReconnection()
+                await self.resumeForegroundSession()
+            }
+            return
+        }
+        chatContainer?.resumeMediaAfterSessionCheck()
         consumePendingNotificationRouteIfPossible()
+    }
+
+    func resumeInterruptedUploads(uid: String) {
+        guard logoutRouteID == nil, window.windowScene?.activationState == .foregroundActive,
+              network.currentStatus.isOnline, !needsForegroundRecovery,
+              localChatSession?.accountID == uid,
+              let version = LoginManager.shared.activeSessionVersion,
+              localChatSession?.version == version else { return }
+        chatContainer?.resumeMediaAfterSessionCheck()
     }
 
     private func applyCurrentRolloutDecision() async -> Bool {
@@ -720,6 +977,9 @@ final class AppCoordinator {
 
     @MainActor
     func handleSceneDidEnterBackground() async {
+        sceneGeneration += 1
+        needsForegroundRecovery = false
+        if localChatSession != nil { chatContainer?.beginMediaReconnection() }
         await appSessionRuntime.handleSceneDidEnterBackground()
     }
 

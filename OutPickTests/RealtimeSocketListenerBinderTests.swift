@@ -51,6 +51,8 @@ struct RealtimeSocketListenerBinderTests {
         #expect(listener.clientEvents == [.connect, .error, .disconnect])
         #expect(listener.namedEvents == [
             RealtimeSocketListenerBinder.serverConnectReadyEvent,
+            RealtimeSocketListenerBinder.sessionReplacedEvent,
+            RealtimeSocketListenerBinder.deliveryGapEvent,
             RealtimeSocketListenerBinder.chatMessageEvent,
             RealtimeSocketListenerBinder.imagesReceivedEvent,
             RealtimeSocketListenerBinder.videoReceivedEvent,
@@ -70,7 +72,7 @@ struct RealtimeSocketListenerBinderTests {
         #expect(binder.bind(to: listener, callbacks: callbacks))
         #expect(!binder.bind(to: listener, callbacks: callbacks))
         #expect(listener.clientEvents.count == 3)
-        #expect(listener.namedEvents.count == 9)
+        #expect(listener.namedEvents.count == 11)
     }
 
     @Test func repeatedConnectCallbackDoesNotChangeRegistrationCount() {
@@ -84,7 +86,7 @@ struct RealtimeSocketListenerBinderTests {
 
         #expect(callbacks.connectedPayloads.count == 2)
         #expect(listener.clientEvents.count == 3)
-        #expect(listener.namedEvents.count == 9)
+        #expect(listener.namedEvents.count == 11)
     }
 
     @Test func newBinderRegistersAnIndependentSocketSurface() {
@@ -95,9 +97,9 @@ struct RealtimeSocketListenerBinderTests {
         RealtimeSocketListenerBinder().bind(to: secondListener, callbacks: .spy())
 
         #expect(firstListener.clientEvents.count == 3)
-        #expect(firstListener.namedEvents.count == 9)
+        #expect(firstListener.namedEvents.count == 11)
         #expect(secondListener.clientEvents.count == 3)
-        #expect(secondListener.namedEvents.count == 9)
+        #expect(secondListener.namedEvents.count == 11)
     }
 
     @Test func namedEventsForwardPayloadsToTheirActorBridgeCallbacks() {

@@ -37,16 +37,22 @@ final class DefaultSocialAuthRepository:
     SocialAuthRepositoryProtocol,
     AccountDeletionReauthenticating {
     private let kakaoAuthBridge: any KakaoAuthBridgeCalling
+    let deviceSessions: DeviceSessionClient?
 
-    init(kakaoAuthBridge: any KakaoAuthBridgeCalling) {
+    init(
+        kakaoAuthBridge: any KakaoAuthBridgeCalling,
+        deviceSessions: DeviceSessionClient? = nil
+    ) {
         self.kakaoAuthBridge = kakaoAuthBridge
+        self.deviceSessions = deviceSessions
     }
 
     static func live(
         transport: any CloudFunctionsTransporting = FirebaseCloudFunctionsTransport()
     ) -> DefaultSocialAuthRepository {
         DefaultSocialAuthRepository(
-            kakaoAuthBridge: CloudFunctionsKakaoAuthBridgeClient(transport: transport)
+            kakaoAuthBridge: CloudFunctionsKakaoAuthBridgeClient(transport: transport),
+            deviceSessions: DeviceSessionClient.isEnabled ? DeviceSessionClient(transport: transport) : nil
         )
     }
 
@@ -124,15 +130,28 @@ final class DefaultSocialAuthRepository:
             }
         }
 
-        return firebaseTokenValid ? authenticatedUser : nil
+        guard firebaseTokenValid else { return nil }
+        return authenticatedUser
     }
 
     // MARK: - Sign-in (UI)
 
     @MainActor
     func signInWithGoogle(presenter: UIViewController) async throws -> AuthenticatedUser {
+        try await signInWithGoogle(presenter: presenter, deviceSessions: deviceSessions)
+    }
+
+    @MainActor
+    private func signInWithGoogle(
+        presenter: UIViewController,
+        deviceSessions: DeviceSessionClient?,
+        confirmImmediately: Bool = true
+    ) async throws -> AuthenticatedUser {
+        let operationID = try await deviceSessions?.begin(provider: .google, deviceID: UIDevice.persistentDeviceID)
         let user: GIDGoogleUser = try await withCheckedThrowingContinuation { cont in
-            GIDSignIn.sharedInstance.signIn(withPresenting: presenter) { result, error in
+            GIDSignIn.sharedInstance.signIn(
+                withPresenting: presenter, hint: nil, additionalScopes: nil, nonce: operationID
+            ) { result, error in
                 if let error { cont.resume(throwing: error); return }
                 guard let user = result?.user else {
                     cont.resume(throwing: LoginAuthError.missingIDToken)
@@ -154,30 +173,53 @@ final class DefaultSocialAuthRepository:
             }
         }
 
-        return makeGoogleAuthenticatedUser(from: authUser)
+        let original = makeGoogleAuthenticatedUser(from: authUser)
+        guard let deviceSessions, let operationID else { return original }
+
+        let pending = try await deviceSessions.prepareGoogle(operationID: operationID, idToken: idToken)
+        guard pending.identityKey == original.identityKey else { throw DeviceSessionError.identityChanged }
+        let sessionUser = try await signInWithFirebaseCustomToken(pending.firebaseCustomToken)
+        guard sessionUser.uid == original.identityKey,
+              sessionUser.providerData.contains(where: {
+                  $0.providerID == "google.com" && $0.uid == original.providerUserID
+              }) else {
+            throw DeviceSessionError.identityChanged
+        }
+        try await refreshIDToken(for: sessionUser)
+        if confirmImmediately { try await deviceSessions.confirm(allowPendingDeletion: true) }
+        return original
     }
 
     @MainActor
     func signInWithKakao(presenter: UIViewController) async throws -> AuthenticatedUser {
+        try await signInWithKakao(deviceSessions: deviceSessions)
+    }
+
+    @MainActor
+    private func signInWithKakao(
+        deviceSessions: DeviceSessionClient?,
+        confirmImmediately: Bool = true
+    ) async throws -> AuthenticatedUser {
         // Talk 가능하면 Talk, 아니면 Account
-        let accessToken: String
+        let operationID = try await deviceSessions?.begin(provider: .kakao, deviceID: UIDevice.persistentDeviceID)
+        let oauth: OAuthToken
         if UserApi.isKakaoTalkLoginAvailable() {
-            accessToken = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                UserApi.shared.loginWithKakaoTalk { token, error in
+            oauth = try await withCheckedThrowingContinuation { cont in
+                UserApi.shared.loginWithKakaoTalk(nonce: operationID) { token, error in
                     if let error { cont.resume(throwing: error) }
-                    else if let accessToken = token?.accessToken, !accessToken.isEmpty {
-                        cont.resume(returning: accessToken)
+                    else if let token, !token.accessToken.isEmpty {
+                        cont.resume(returning: token)
                     } else {
                         cont.resume(throwing: LoginAuthError.missingIDToken)
                     }
                 }
             }
         } else {
-            accessToken = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                UserApi.shared.loginWithKakaoAccount { token, error in
+            oauth = try await withCheckedThrowingContinuation { cont in
+                UserApi.shared.loginWithKakaoAccount(nonce: operationID) { token, error in
                     if let error { cont.resume(throwing: error) }
-                    else if let accessToken = token?.accessToken, !accessToken.isEmpty {
-                        cont.resume(returning: accessToken)
+                    else if let token, !token.accessToken.isEmpty {
+                        cont.resume(returning: token)
                     } else {
                         cont.resume(throwing: LoginAuthError.missingIDToken)
                     }
@@ -196,9 +238,19 @@ final class DefaultSocialAuthRepository:
             }
         }
 
+        guard let deviceSessions, let operationID else {
+            return try await signInToFirebaseWithKakao(accessToken: oauth.accessToken, kakaoUser: kakaoUser)
+        }
+        guard let idToken = oauth.idToken, !idToken.isEmpty else { throw DeviceSessionError.missingProviderProof }
+        let bridge = try await deviceSessions.prepareKakao(
+            operationID: operationID, idToken: idToken, accessToken: oauth.accessToken
+        )
+        guard bridge.providerUserID == kakaoUser.id.map(String.init) else {
+            throw DeviceSessionError.identityChanged
+        }
         return try await signInToFirebaseWithKakao(
-            accessToken: accessToken,
-            kakaoUser: kakaoUser
+            bridge: bridge, kakaoUser: kakaoUser, deviceSessions: deviceSessions,
+            confirmImmediately: confirmImmediately
         )
     }
 
@@ -225,9 +277,11 @@ final class DefaultSocialAuthRepository:
     ) async throws -> AuthenticatedUser {
         switch provider {
         case .google:
-            return try await signInWithGoogle(presenter: presenter)
+            return try await signInWithGoogle(
+                presenter: presenter, deviceSessions: deviceSessions, confirmImmediately: false
+            )
         case .kakao:
-            return try await signInWithKakao(presenter: presenter)
+            return try await signInWithKakao(deviceSessions: deviceSessions, confirmImmediately: false)
         }
     }
 
@@ -399,21 +453,23 @@ final class DefaultSocialAuthRepository:
         let bridge = try await kakaoAuthBridge.exchangeKakaoToken(
             accessToken: accessToken
         )
+        return try await signInToFirebaseWithKakao(bridge: bridge, kakaoUser: kakaoUser)
+    }
 
-        let firebaseUser = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<FirebaseAuth.User, Error>) in
-            Auth.auth().signIn(withCustomToken: bridge.firebaseCustomToken) { result, error in
-                if let error {
-                    cont.resume(throwing: error)
-                } else if let user = result?.user {
-                    cont.resume(returning: user)
-                } else {
-                    cont.resume(throwing: LoginAuthError.missingIDToken)
-                }
-            }
-        }
-
+    @MainActor
+    private func signInToFirebaseWithKakao(
+        bridge: KakaoFirebaseAuthBridgeResponse,
+        kakaoUser: KakaoSDKUser.User,
+        deviceSessions: DeviceSessionClient? = nil,
+        confirmImmediately: Bool = true
+    ) async throws -> AuthenticatedUser {
+        let firebaseUser = try await signInWithFirebaseCustomToken(bridge.firebaseCustomToken)
         guard firebaseUser.uid == bridge.identityKey else {
             throw LoginAuthError.missingIDToken
+        }
+        if let deviceSessions {
+            try await refreshIDToken(for: firebaseUser)
+            if confirmImmediately { try await deviceSessions.confirm(allowPendingDeletion: true) }
         }
 
         return AuthenticatedUser(
@@ -422,5 +478,20 @@ final class DefaultSocialAuthRepository:
             providerUserID: bridge.providerUserID,
             email: bridge.email ?? kakaoUser.kakaoAccount?.email
         )
+    }
+
+    @MainActor
+    private func signInWithFirebaseCustomToken(_ token: String) async throws -> FirebaseAuth.User {
+        try await withCheckedThrowingContinuation { continuation in
+            Auth.auth().signIn(withCustomToken: token) { result, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let user = result?.user {
+                    continuation.resume(returning: user)
+                } else {
+                    continuation.resume(throwing: LoginAuthError.missingIDToken)
+                }
+            }
+        }
     }
 }

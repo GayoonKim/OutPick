@@ -213,7 +213,8 @@ final class ImageCachePipeline {
         try await loadImage(path: path, maxBytes: maxBytes, storePolicy: .memoryAndDisk, priority: .visible)
     }
 
-    func loadImage(path: String, maxBytes: Int, storePolicy: ImageCacheStorePolicy, priority: ImageRequestPriority) async throws -> UIImage {
+    func loadImage(path: String, maxBytes: Int, storePolicy: ImageCacheStorePolicy, priority: ImageRequestPriority,
+                   groupedFetch: Fetcher? = nil) async throws -> UIImage {
         rememberCachePath(path)
         return try await ImageCacheMetrics.shared.request("pipelineRequest", key: path) {
             try Task.checkCancellation()
@@ -235,6 +236,15 @@ final class ImageCachePipeline {
                     return cached
                 }
                 try Task.checkCancellation()
+                if let groupedFetch {
+                    let bytes = try await groupedFetch(path, maxBytes)
+                    let value = try await processor.stored(bytes)
+                    if Task.isCancelled {
+                        await value.release?()
+                        throw CancellationError()
+                    }
+                    return value
+                }
                 return try await processor.download(path: path, maxBytes: maxBytes)
             }
             try Task.checkCancellation()

@@ -7,6 +7,7 @@ final class ChatMediaBoundaryQA {
     enum Mode: String { case expiredOriginal, holdURL, holdFile }
     enum Failure: Error { case timedOut }
     static let roomID = "MFBgh49togDCjlnPt4CM"
+    private let targetRoomID: String
     private static var processInstance: ChatMediaBoundaryQA?
     let mode: Mode
     let messageID: String
@@ -20,7 +21,7 @@ final class ChatMediaBoundaryQA {
     private var held = false
     private var delayedRequest = false
 
-    init(mode: Mode, messageID: String, runID: UUID, root: URL,
+    init(mode: Mode, messageID: String, runID: UUID, root: URL, targetRoomID: String = ChatMediaBoundaryQA.roomID,
          timeout: TimeInterval = 300, now: @escaping () -> Date = Date.init,
          sleep: @escaping (TimeInterval) async throws -> Void = {
              try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
@@ -30,6 +31,7 @@ final class ChatMediaBoundaryQA {
              _ = await Task.detached { try? await Task.sleep(nanoseconds: 200_000_000) }.value
          }, record: @escaping (String) -> Void = { print($0) }) throws {
         self.mode = mode; self.messageID = messageID; self.runID = runID
+        self.targetRoomID = targetRoomID
         self.directory = root.appendingPathComponent(runID.uuidString, isDirectory: true)
         self.timeout = timeout; self.now = now; self.wait = wait; self.sleep = sleep; self.record = record
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -53,7 +55,8 @@ final class ChatMediaBoundaryQA {
         if let existing = processInstance { return existing }
         guard let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let value = try? ChatMediaBoundaryQA(mode: mode, messageID: message, runID: run,
-                                            root: root.appendingPathComponent("ChatBoundaryQA", isDirectory: true))
+                                            root: root.appendingPathComponent("ChatBoundaryQA", isDirectory: true),
+                                            targetRoomID: ProcessInfo.processInfo.environment["OUTPICK_BOUNDARY_QA_ROOM"] ?? roomID)
         processInstance = value
         return value
     }
@@ -64,7 +67,7 @@ final class ChatMediaBoundaryQA {
         return matches(request)
     }
     func matches(_ request: ChatMediaURLRequest) -> Bool {
-        request.roomID == Self.roomID && request.messageID == messageID && request.variant == "original"
+        request.roomID == targetRoomID && request.messageID == messageID && request.variant == "original"
     }
     func event(_ name: String, details: String = "") {
         record("[MediaBoundaryQA] run=\(runID.uuidString) mode=\(mode.rawValue) event=\(name) \(details) epoch=\(now().timeIntervalSince1970)")

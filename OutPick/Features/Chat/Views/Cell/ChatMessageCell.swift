@@ -23,6 +23,8 @@ class ChatMessageCell: UICollectionViewCell {
         case none
         case uploading(Double)
         case processing
+        case confirming
+        case preparing
         case failed
     }
 
@@ -130,7 +132,7 @@ class ChatMessageCell: UICollectionViewCell {
         let button = UIButton(type: .system)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.accessibilityIdentifier = "chat.mediaUpload.delete"
-        button.accessibilityLabel = "실패한 이미지 삭제"
+        button.accessibilityLabel = "실패한 메시지 삭제"
         var config = UIButton.Configuration.plain()
         config.image = UIImage(
             systemName: "trash.circle.fill",
@@ -1012,12 +1014,21 @@ class ChatMessageCell: UICollectionViewCell {
         case .waiting(let count):
             mediaUploadProgressView.showWaiting(count: count)
             contentView.bringSubviewToFront(mediaUploadProgressView)
-        case .processing:
+        case .processing, .preparing:
             mediaUploadProgressView.show(progress: nil)
+            contentView.bringSubviewToFront(mediaUploadProgressView)
+        case .confirming:
+            mediaUploadProgressView.show(progress: 1)
             contentView.bringSubviewToFront(mediaUploadProgressView)
         case .failed:
             mediaUploadProgressView.showFailure()
             contentView.bringSubviewToFront(mediaUploadProgressView)
+        }
+        switch state {
+        case .none, .confirming, .preparing:
+            break
+        case .uploading, .waiting, .processing, .failed:
+            let failed = state == .failed
             timeLabel.isHidden = true
             NSLayoutConstraint.deactivate([
                 timeBottomConstraint,
@@ -1025,8 +1036,13 @@ class ChatMessageCell: UICollectionViewCell {
                 timeLeftOfHostTrailing
             ].compactMap { $0 })
             imageUploadRecoveryStack.isHidden = false
-            imageUploadRetryButton.isHidden = false
+            imageUploadRetryButton.isHidden = !failed
             imageUploadDeleteButton.isHidden = false
+            imageUploadDeleteButton.accessibilityLabel = failed ? "실패한 메시지 삭제" : "전송 취소"
+            imageUploadDeleteButton.configuration?.image = UIImage(
+                systemName: failed ? "trash.circle.fill" : "xmark.circle.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+            )
             failedIconImageView.isHidden = true
             mountMediaUploadRecoveryActions(on: imagesPreviewCollectionView)
         }

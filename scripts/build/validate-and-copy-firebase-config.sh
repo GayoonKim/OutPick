@@ -43,7 +43,7 @@ plist_reversed_client_id=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID
 
 case "$OUTPICK_ENVIRONMENT" in
   development)
-    expected_kakao_fingerprint="d9f6d5115799a4f991b2006c2921d3868b73df08cbfdf34ad567189001c7b26b"
+    expected_kakao_fingerprint="b606c5e3111e808919a746abf27ae8934a936d67089794d24292006821701589"
     expected_socket_url="https://outpick-socket-development-xyenspjiwa-du.a.run.app"
     [ "$PRODUCT_BUNDLE_IDENTIFIER" = "GayoonKim.OutPick.dev" ] || \
       fail "Development Bundle ID는 GayoonKim.OutPick.dev여야 합니다."

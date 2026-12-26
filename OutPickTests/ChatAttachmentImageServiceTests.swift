@@ -332,7 +332,7 @@ extension ChatAttachmentImageServiceTests {
         #expect(try Data(contentsOf: lease.fileURL) == bytes)
         let hit = try #require(try await files.cachedOriginal(original))
         await hit.release()
-        #expect(repository.calls == 1 && http.calls == 1)
+        #expect(repository.calls == 1 && http.calls == 0 && http.rangeCalls == 1)
         #expect(sdk.imageFileFetchCount == 0)
         #expect(lease.beginPhotoLibrarySubmission())
         files.invalidateSession()
@@ -349,7 +349,17 @@ extension ChatAttachmentImageServiceTests {
         let expiry = Date().addingTimeInterval(600)
         let repository = AttachmentMediaURLSpy(expiry: expiry)
         let http = AttachmentMediaHTTPSpy(bytes: bytes)
-        let downloads = ChatMediaSignedDownloadService(repository: repository, http: http)
+        let downloads = ChatMediaSignedDownloadService(repository: repository, http: http, stream: { request in
+            http.rangeCalls += 1
+            return ChatStorageStream { continuation in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Range": "bytes 0-\(bytes.count - 1)/\(bytes.count)",
+                                   "Content-Type": "video/mp4", "x-goog-generation": "1"])!
+                continuation.yield(.response(response))
+                continuation.yield(.bytes(bytes))
+                continuation.finish()
+            }
+        })
         let sdk = FirebaseImageStorageRepositoryFake()
         let index = ChatMediaExpiryCacheIndex(root: root.appendingPathComponent("index"))
         let resource = ChatMediaCacheResource.attachment(
@@ -376,6 +386,7 @@ private final class AttachmentMediaURLSpy: ChatMediaURLRepository {
 private final class AttachmentMediaHTTPSpy: ChatMediaHTTPDownloading, @unchecked Sendable {
     let bytes: Data
     @MainActor var calls = 0
+    @MainActor var rangeCalls = 0
     init(bytes: Data) { self.bytes = bytes }
     func download(_ url: URL) async throws -> (URL, Int) {
         try await MainActor.run {

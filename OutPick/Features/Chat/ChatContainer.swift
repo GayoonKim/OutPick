@@ -11,8 +11,58 @@ import Foundation
 @MainActor
 final class ChatContainer {
     private let messageCacheSession = ChatMessageCacheSession()
+    private let chatControllers = NSHashTable<ChatViewController>.weakObjects()
+    private var networkPhase: ChatMediaReconnectState.Phase = .ready
+
+    func trackMediaSession(of controller: ChatViewController) {
+        chatControllers.add(controller)
+        switch networkPhase {
+        case .offline: controller.pauseForNetworkLoss()
+        case .checking: controller.beginMediaReconnection()
+        case .unavailable:
+            controller.beginMediaReconnection()
+            controller.mediaReconnectionFailed()
+        case .ended: controller.invalidateMediaSession()
+        case .ready:
+            if DeviceSessionClient.isEnabled { controller.mediaReconnect.requireConfirmationForCachedMedia() }
+        }
+    }
+
+    func pauseForNetworkLoss() {
+        networkPhase = .offline
+        for controller in chatControllers.allObjects { controller.pauseForNetworkLoss() }
+    }
+
+    func beginMediaReconnection() {
+        networkPhase = .checking
+        for controller in chatControllers.allObjects { controller.beginMediaReconnection() }
+    }
+
+    func mediaReconnectionFailed() {
+        networkPhase = .unavailable
+        for controller in chatControllers.allObjects { controller.mediaReconnectionFailed() }
+    }
+
+    func resumeMediaAfterSessionCheck() {
+        networkPhase = .ready
+        for controller in chatControllers.allObjects {
+            controller.resumeMediaAfterSessionCheck()
+        }
+    }
+
+    func pauseMediaForSessionCheck() {
+        networkPhase = .checking
+        for controller in chatControllers.allObjects {
+            controller.pauseMediaForSessionCheck()
+        }
+    }
 
     func invalidateMessageCacheSession() {
+        networkPhase = .ended
+        for controller in chatControllers.allObjects {
+            controller.invalidateMediaSession()
+        }
+        chatControllers.removeAllObjects()
         chatRoomSearchSessionUseCase.stop()
         messageCacheSession.invalidate()
         originalFiles.invalidateSession()
@@ -21,6 +71,7 @@ final class ChatContainer {
     }
     private let originalFiles: ChatOriginalFileService
     private let signedDownloads: ChatMediaSignedDownloadService
+    private let mediaCleaner: DefaultChatDeletionMediaCleaner
     let originalFileAccountID: String
     let persistence: ChatPersistenceProvider
     let chatRoomSearchSessionUseCase: any ChatRoomSearchSessionUseCaseProtocol
@@ -78,6 +129,7 @@ final class ChatContainer {
         joinedRoomsStore: JoinedRoomsSessionStoring,
         joinedRoomsRuntime: JoinedRoomsSessionRuntimeHandling,
         currentUserProvider: CurrentUserProviding,
+        networkStatusProvider: NetworkStatusProviding = NWPathNetworkStatusProvider(),
         realtimeSocketService: RealtimeSocketService,
         avatarImageManager: AvatarImageManaging,
         featureGate: any AppFeatureGateChecking,
@@ -116,21 +168,25 @@ final class ChatContainer {
         )
         self.originalFiles = originalFiles
         let playbackResolver = DefaultChatVideoPlaybackResolver(
-            repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads), originalFiles: originalFiles)
+            repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads),
+            originalFiles: originalFiles, readClient: signedDownloads)
         self.chatVideoPlaybackResolver = playbackResolver
         self.storageDownloadURLCache = playbackResolver
         let searchDeletionFence = ChatSearchDeletionFence()
+        let mediaCleaner = DefaultChatDeletionMediaCleaner(
+            imageLoader: attachmentImageLoader,
+            videoDiskCache: OPVideoDiskCache.shared,
+            storageURLResolver: playbackResolver,
+            originalFiles: originalFiles,
+            signedDownloads: signedDownloads
+        )
+        self.mediaCleaner = mediaCleaner
         let deletionSyncUseCase = ChatDeletionSyncUseCase(
             repository: FirebaseChatDeletionSyncRepository(
                 messageRepository: repositories.messageRepository
             ),
             persistence: persistence.deletionSyncStore,
-            mediaCleaner: DefaultChatDeletionMediaCleaner(
-                imageLoader: attachmentImageLoader,
-                videoDiskCache: OPVideoDiskCache.shared,
-                storageURLResolver: playbackResolver,
-                originalFiles: originalFiles
-            ),
+            mediaCleaner: mediaCleaner,
             searchFence: searchDeletionFence
         )
         self.chatDeletionSyncUseCase = deletionSyncUseCase
@@ -151,7 +207,8 @@ final class ChatContainer {
             searchVisibility: userBlockVisibilityStore as? any UserBlockVisibilityObserving,
             searchDeletionFence: searchDeletionFence,
             cacheSession: messageCacheSession,
-            currentAccountID: { currentUserProvider.canonicalUserID }
+            currentAccountID: { currentUserProvider.canonicalUserID },
+            networkStatusProvider: networkStatusProvider
         )
         self.managers = managers
         self.avatarImageManager = avatarImageManager
@@ -367,7 +424,9 @@ final class ChatContainer {
             deletionSyncUseCase: chatDeletionSyncUseCase,
             roomRoleSession: roleSession,
             roomRoleUseCase: observeRoomRoleUseCase,
-            networkStatusProvider: managers.networkStatusProvider
+            networkStatusProvider: managers.networkStatusProvider,
+            mediaRepository: firebaseRepositories.messageRepository,
+            mediaCleaner: mediaCleaner
         )
     }
 

@@ -73,6 +73,8 @@ protocol FirebaseChatRoomRepositoryProtocol: CreateRoomRepositoryProtocol {
     func updateRoomLastMessage(roomID: String, date: Date?, msg: String, senderUID: String?) async
     
     /// 방 이름/설명만 갱신
+    func updateEditedRoom(original: ChatRoom, edited: ChatRoom, imageChanged: Bool, writerVersion: Int?) async throws -> ChatRoom
+
     func updateRoomMetadata(
         roomID: String,
         roomName: String,

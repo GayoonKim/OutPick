@@ -92,6 +92,9 @@ final class ChatRoomSettingViewModel {
     private var mediaIsLoadingStorage: Bool = false
     private var mediaHasMoreStorage: Bool = false
     private var galleryItemsByID: [String: GalleryItemModel] = [:]
+    private var gallerySources: [String: ChatRoomSettingMediaItem] = [:]
+    var knownGalleryItems: [ChatRoomSettingMediaItem] { gallerySources.values.filter { !$0.isExpired } }
+    var confirmMedia: (([ChatRoomSettingMediaItem]) async throws -> [ChatRoomSettingMediaItem])?
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -267,12 +270,13 @@ final class ChatRoomSettingViewModel {
 
         do {
             let result = try await loadMediaUseCase.loadInitial(room: roomInfo)
-            let uniqueItems = Self.uniqueMediaItems(from: result.items)
+            gallerySources = Dictionary(result.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            mediaHasMoreStorage = result.hasMore
+            let confirmed = try await confirmMedia?(result.items) ?? result.items
+            let uniqueItems = Self.uniqueMediaItems(from: confirmed)
             mediaItems = uniqueItems
             syncGalleryCache(with: uniqueItems)
-            mediaHasMoreStorage = result.hasMore
         } catch {
-            mediaHasMoreStorage = false
             print("❌ 초기 미디어 로드 실패:", error)
         }
     }
@@ -288,7 +292,9 @@ final class ChatRoomSettingViewModel {
 
             guard !result.items.isEmpty else { return }
 
-            mediaItems = Self.mergeMediaItems(existing: mediaItems, appending: result.items)
+            for item in result.items { gallerySources[item.id] = item }
+            let confirmed = try await confirmMedia?(result.items) ?? result.items
+            mediaItems = Self.mergeMediaItems(existing: mediaItems, appending: confirmed)
             syncGalleryCache(with: mediaItems)
         } catch {
             print("❌ 미디어 추가 로드 실패:", error)
@@ -299,6 +305,20 @@ final class ChatRoomSettingViewModel {
         let available = mediaItems.filter { !$0.isExpired }
         syncGalleryCache(with: available)
         if available.count != mediaItems.count { mediaItems = available }
+    }
+
+    func updateGalleryItems(previous: [ChatRoomSettingMediaItem], current: [ChatRoomSettingMediaItem]) -> Set<String> {
+        let ids = Set(previous.map(\.id))
+        let known = ids.intersection(gallerySources.keys)
+        let updated = current.filter { known.contains($0.id) }
+        let changed = Set(mediaItems.filter { known.contains($0.id) && !updated.contains($0) }.map(\.id))
+        for id in changed { galleryItemsByID[id] = nil }
+        for item in updated { gallerySources[item.id] = item }
+        let remaining = mediaItems.filter { !known.contains($0.id) }
+        if !changed.isEmpty || updated.count != mediaItems.count - remaining.count {
+            mediaItems = Self.mergeMediaItems(existing: remaining, appending: updated)
+        }
+        return changed
     }
 
     func thumbnailImage(for item: ChatRoomSettingMediaItem) async -> UIImage? {
@@ -315,6 +335,7 @@ final class ChatRoomSettingViewModel {
         }
         guard !item.isExpired else { return nil }
 
+        guard mediaItems.contains(item) else { return nil }
         let galleryItem = makeGalleryItem(from: materialized)
         galleryItemsByID[item.id] = galleryItem
         return galleryItem.image
@@ -329,7 +350,7 @@ final class ChatRoomSettingViewModel {
         if !missingItems.isEmpty {
             let materialized = await materializeMediaThumbs(for: missingItems)
             for media in materialized {
-                guard !media.item.isExpired else { continue }
+                guard !media.item.isExpired, mediaItems.contains(media.item) else { continue }
                 galleryItemsByID[media.item.id] = makeGalleryItem(from: media)
             }
         }

@@ -41,10 +41,23 @@ final class LoginManager {
     private(set) var authenticatedUser: AuthenticatedUser?
 
     var deviceIDListener: ListenerRegistration?
+    private var replacementListener: ListenerRegistration?
+    private var replacementWatchID: UUID?
+    private var watchRecoveryTask: Task<Void, Never>?
+    private var watchRetryDelay = 1
+    private(set) var sessionCheckID = UUID()
+    @MainActor private var sessionCheckTask: Task<DeviceSessionClient.Status, Never>?
+    @MainActor private var checkingSessionID: UUID?
+    @MainActor private(set) var activeSessionVersion: Int?
+    private var sessionExitNotice: String?
 
     /// 강제 로그아웃이 필요할 때 AppCoordinator로 라우팅을 위임하기 위한 콜백
     /// - 참고: AppCoordinator에서 주입합니다.
     var onForceLogout: (() -> Void)?
+    var onDeviceSessionReplaced: (@MainActor () -> Void)?
+    var onDeviceSessionUnconfirmed: (@MainActor () -> Void)?
+    var onNewDeviceLogin: (@MainActor (Int) -> Void)?
+    var deviceSessions: DeviceSessionClient? { authRepository.deviceSessions }
 
     // MARK: - 중복 로그인 리스너 상태
     // Firestore 리스너는 attach 직후(캐시 → 서버) 여러 번 호출될 수 있어요.
@@ -84,6 +97,11 @@ final class LoginManager {
     }
 
     func setAuthenticatedUser(_ user: AuthenticatedUser) {
+        sessionCheckID = UUID()
+        if authenticatedUser?.identityKey != user.identityKey {
+            stopDeviceSessionReplacementWatch()
+            sessionExitNotice = nil
+        }
         let normalizedIdentityKey = user.identityKey.trimmingCharacters(in: .whitespacesAndNewlines)
         self.authenticatedUser = user
         self.authUserKey = normalizedIdentityKey
@@ -103,6 +121,7 @@ final class LoginManager {
     }
 
     func clearAuthUserKey() {
+        sessionCheckID = UUID()
         self.authUserKey = ""
         self.userDocumentID = ""
         self.hasResolvedUserDocumentID = false
@@ -122,12 +141,18 @@ final class LoginManager {
         self.hasResolvedUserDocumentID = false
     }
 
+    @MainActor
     func logout() {
-        clearSessionAndNotifyForceLogout()
+        activeSessionVersion = nil
+        clearSessionAndNotifyForceLogout(localKakaoLogout: deviceSessions != nil)
     }
 
     @MainActor
     func clearSessionForAccountDeletion() async {
+        activeSessionVersion = nil
+        sessionCheckID = UUID()
+        stopDeviceSessionReplacementWatch()
+        sessionExitNotice = nil
         deviceIDListener?.remove()
         deviceIDListener = nil
         hasSeenOwnDeviceID = false
@@ -179,6 +204,12 @@ final class LoginManager {
         clearAuthUserKey()
         clearUserDocumentID()
 
+        // 세션을 발급한 Firebase 사용자는 토큰 갱신이 지연되더라도 서버 상태 확인 경로로 보낸다.
+        if deviceSessions != nil, let existing = authenticatedUserFromFirebaseCurrentUser() {
+            setAuthenticatedUser(existing)
+            return true
+        }
+
         let providers: [AuthProvider]
         switch cachedAuthProvider() {
         case .kakao:
@@ -225,6 +256,8 @@ final class LoginManager {
             let resolved = try await userProfileRepository.resolveOrCreateUserDocumentID(
                 authenticatedUser: authenticatedUser
             )
+            guard self.authenticatedUser?.identityKey == authenticatedUser.identityKey,
+                  self.authUserKey == canonicalUserDocumentID else { throw CancellationError() }
             setUserDocumentID(resolved)
             hasResolvedUserDocumentID = true
             return resolved
@@ -335,6 +368,187 @@ final class LoginManager {
     // MARK: - 중복 로그인 로그아웃 처리
 
     @MainActor
+    func startDeviceSessionReplacementWatch() {
+        guard DeviceSessionClient.isEnabled, let uid = authenticatedUser?.identityKey,
+              replacementWatchID == nil else { return }
+        let watchID = UUID()
+        replacementWatchID = watchID
+        Task { @MainActor [weak self] in
+            let listener = await DeviceSessionClient.observeReplacement(for: uid, onLogin: { [weak self] version in
+                guard let self, self.replacementWatchID == watchID else { return }
+                self.onNewDeviceLogin?(version)
+            }, onUnconfirmed: { [weak self] in
+                guard let self, self.replacementWatchID == watchID else { return }
+                self.recoverSessionWatch(uid: uid, watchID: watchID)
+            }) { [weak self] in
+                guard let self, self.replacementWatchID == watchID else { return }
+                self.handleConfirmedDeviceReplacement()
+            }
+            guard let self, self.replacementWatchID == watchID else {
+                listener?.remove()
+                return
+            }
+            self.replacementListener = listener
+            if listener == nil {
+                self.recoverSessionWatch(uid: uid, watchID: watchID)
+            }
+        }
+    }
+
+    @MainActor
+    private func recoverSessionWatch(uid: String, watchID: UUID) {
+        guard watchRecoveryTask == nil else { return }
+        if activeSessionVersion != nil {
+            activeSessionVersion = nil
+            onDeviceSessionUnconfirmed?()
+        }
+        watchRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled, self.replacementWatchID == watchID {
+                let state = await self.recheckDeviceSession(uid: uid)
+                guard self.replacementWatchID == watchID, !Task.isCancelled else { return }
+                guard state == .active || state == .unavailable else { return }
+                let delay = self.watchRetryDelay
+                self.watchRetryDelay = min(30, delay * 2)
+                do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+                catch { return }
+                if state == .active {
+                    self.replacementListener?.remove()
+                    self.replacementListener = nil
+                    self.replacementWatchID = nil
+                    self.watchRecoveryTask = nil
+                    self.startDeviceSessionReplacementWatch()
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func recheckDeviceSession(uid: String) async -> DeviceSessionClient.Status {
+        guard let sessions = authRepository.deviceSessions else { return .active }
+        guard authenticatedUser?.identityKey == uid else { return .unavailable }
+        return await sharedSessionCheck { [self] checkID in
+            await refreshSessionState(sessions, uid: uid, checkID: checkID)
+        }
+    }
+
+    @MainActor
+    func invalidateSessionChecks() {
+        sessionCheckID = UUID()
+    }
+
+    @MainActor
+    func sharedSessionCheck(
+        _ check: @escaping @MainActor (UUID) async -> DeviceSessionClient.Status
+    ) async -> DeviceSessionClient.Status {
+        let checkID = sessionCheckID
+        // 조회를 시작한 작업만 상태를 반영하고 진행 중인 조회를 정리한다.
+        let task: Task<DeviceSessionClient.Status, Never>
+        if checkingSessionID == checkID, let current = sessionCheckTask {
+            task = current
+        } else {
+            task = Task { @MainActor in
+                defer {
+                    if checkingSessionID == checkID {
+                        sessionCheckTask = nil
+                        checkingSessionID = nil
+                    }
+                }
+                return await check(checkID)
+            }
+            checkingSessionID = checkID
+            sessionCheckTask = task
+        }
+        let status = await task.value
+        // 종료를 확인한 작업은 로컬 로그아웃을 수행하면서 조회 세대도 바꾼다.
+        if status == .ended, authenticatedUser == nil { return .ended }
+        return checkID == sessionCheckID ? status : .unavailable
+    }
+
+    @MainActor
+    private func refreshSessionState(
+        _ sessions: DeviceSessionClient, uid: String, checkID: UUID
+    ) async -> DeviceSessionClient.Status {
+        let state = try? await sessions.sessionState()
+        guard checkID == sessionCheckID, authenticatedUser?.identityKey == uid else { return .unavailable }
+        if state == nil, let user = Auth.auth().currentUser, user.uid == uid,
+           let token = try? await user.getIDTokenResult(), token.claims["outpickDeviceSession"] == nil,
+           checkID == sessionCheckID, Auth.auth().currentUser === user {
+            handleConfirmedDeviceReplacement()
+            return .ended
+        }
+        guard checkID == sessionCheckID, authenticatedUser?.identityKey == uid else {
+            return .unavailable
+        }
+        if state?.status == .ended {
+            activeSessionVersion = nil
+            handleConfirmedDeviceReplacement()
+            return .ended
+        }
+        guard let version = state?.version, version > 0 else {
+            let wasActive = activeSessionVersion != nil
+            activeSessionVersion = nil
+            if wasActive { onDeviceSessionUnconfirmed?() }
+            return state?.status == .deletionPending ? .deletionPending : .unavailable
+        }
+        activeSessionVersion = version
+        startDeviceSessionReplacementWatch()
+        return .active
+    }
+
+    @MainActor
+    func writingSessionVersion() throws -> Int? {
+        guard deviceSessions != nil else { return nil }
+        guard let activeSessionVersion, hasAuthenticatedIdentity else { throw DeviceSessionError.sessionUnavailable }
+        return activeSessionVersion
+    }
+
+    @MainActor
+    func mediaSessionReplacementHandler() -> @MainActor () -> Void {
+        let checkID = sessionCheckID
+        let uid = authenticatedUser?.identityKey
+        return { [weak self] in
+            guard let self, DeviceSessionClient.isEnabled, let uid,
+                  self.authenticatedUser?.identityKey == uid, self.sessionCheckID == checkID else { return }
+            self.handleConfirmedDeviceReplacement()
+        }
+    }
+
+    @MainActor
+    func handleDeviceReplacement(uid: String, operationID: String) async {
+        guard DeviceSessionClient.isEnabled, let user = Auth.auth().currentUser,
+              authenticatedUser?.identityKey == uid, user.uid == uid,
+              let token = try? await user.getIDTokenResult(),
+              (token.claims["outpickDeviceSession"] as? String) == operationID,
+              Auth.auth().currentUser === user else { return }
+        handleConfirmedDeviceReplacement()
+    }
+
+    @MainActor
+    private func handleConfirmedDeviceReplacement() {
+        guard authenticatedUser != nil else { return }
+        activeSessionVersion = nil
+        onDeviceSessionReplaced?()
+        sessionExitNotice = "이 기기의 세션이 종료되어 로그아웃됐어요. 다시 로그인해 주세요."
+        clearSessionAndNotifyForceLogout(localKakaoLogout: true)
+    }
+
+    func takeSessionExitNotice() -> String? {
+        defer { sessionExitNotice = nil }
+        return sessionExitNotice
+    }
+
+    private func stopDeviceSessionReplacementWatch() {
+        watchRecoveryTask?.cancel()
+        watchRecoveryTask = nil
+        watchRetryDelay = 1
+        replacementWatchID = nil
+        replacementListener?.remove()
+        replacementListener = nil
+    }
+
+    @MainActor
     private func handleKickedByAnotherDevice() {
         // Alert 표시 중이면 중복 표시/상태 꼬임 방지
         if isPresentingDuplicateAlert { return }
@@ -350,7 +564,9 @@ final class LoginManager {
         }
     }
 
-    private func clearSessionAndNotifyForceLogout() {
+    private func clearSessionAndNotifyForceLogout(localKakaoLogout: Bool = false) {
+        sessionCheckID = UUID()
+        stopDeviceSessionReplacementWatch()
         let cacheAccount = profileCacheAccount(userDocumentID: self.userDocumentID)
 
         // 세션 정리
@@ -384,6 +600,12 @@ final class LoginManager {
         // Firebase/Google 로그아웃
         do { try Auth.auth().signOut() } catch { print("Firebase signOut error: \(error)") }
         GIDSignIn.sharedInstance.signOut()
+
+        if localKakaoLogout {
+            AUTH.tokenManager.deleteToken()
+            invokeForceLogoutOnce()
+            return
+        }
 
         // UX/루트 라우팅은 외부 SDK completion에 묶지 않고 즉시 보장
         DispatchQueue.main.async {

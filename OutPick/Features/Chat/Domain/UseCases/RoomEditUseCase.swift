@@ -62,51 +62,37 @@ final class RoomEditUseCase: RoomEditUseCaseProtocol {
         }
 
         let previousImagePaths = existingImagePaths(in: room)
+        let writerVersion = try await LoginManager.shared.writingSessionVersion()
         var updatedRoom = room
         updatedRoom.roomName = roomName
         updatedRoom.roomDescription = roomDescription
 
         if isImageRemoved {
-            try await chatRoomRepository.removeRoomImagePathsAndUpdateMetadata(
-                roomID: roomID,
-                roomName: roomName,
-                roomDescription: roomDescription
-            )
             updatedRoom.thumbPath = nil
             updatedRoom.originalPath = nil
+            updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: true, writerVersion: writerVersion)
 
             await cleanupCache(for: previousImagePaths)
             cleanupStorage(for: previousImagePaths)
         } else if let imagePair {
             let uploadedImage = try await uploadRoomImage(pair: imagePair, roomID: roomID)
+            updatedRoom.thumbPath = uploadedImage.thumbPath
+            updatedRoom.originalPath = uploadedImage.originalPath
 
             do {
-                try await chatRoomRepository.updateRoomMetadataWithImagePaths(
-                    roomID: roomID,
-                    roomName: roomName,
-                    roomDescription: roomDescription,
-                    thumbPath: uploadedImage.thumbPath,
-                    originalPath: uploadedImage.originalPath
-                )
+                updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: true, writerVersion: writerVersion)
             } catch {
                 cleanupStorage(for: [uploadedImage.thumbPath, uploadedImage.originalPath])
                 await cleanupCache(for: [uploadedImage.thumbPath])
                 throw error
             }
 
-            updatedRoom.thumbPath = uploadedImage.thumbPath
-            updatedRoom.originalPath = uploadedImage.originalPath
-
             try? await roomImageManager.storeImageDataToCache(uploadedImage.previewData, for: uploadedImage.thumbPath)
             await cleanupCache(for: previousImagePaths.filter { $0 != uploadedImage.thumbPath && $0 != uploadedImage.originalPath })
             cleanupStorage(for: previousImagePaths.filter { $0 != uploadedImage.thumbPath && $0 != uploadedImage.originalPath })
             cleanupTemporaryFileIfNeeded(for: imagePair)
         } else {
-            try await chatRoomRepository.updateRoomMetadata(
-                roomID: roomID,
-                roomName: roomName,
-                roomDescription: roomDescription
-            )
+            updatedRoom = try await chatRoomRepository.updateEditedRoom(original: room, edited: updatedRoom, imageChanged: false, writerVersion: writerVersion)
         }
 
         return updatedRoom

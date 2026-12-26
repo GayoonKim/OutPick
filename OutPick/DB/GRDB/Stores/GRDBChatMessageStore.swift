@@ -3,10 +3,13 @@ import GRDB
 
 final class GRDBChatMessageStore: ChatMessagePersisting {
     private let database: AppDatabase
+    private let localSession: ChatLocalSession?
     private let currentAccountID: @Sendable () -> String
 
-    init(database: AppDatabase, currentAccountID: @escaping @Sendable () -> String = { LoginManager.shared.canonicalUserID }) {
+    init(database: AppDatabase, localSession: ChatLocalSession? = nil,
+         currentAccountID: @escaping @Sendable () -> String = { LoginManager.shared.canonicalUserID }) {
         self.database = database
+        self.localSession = localSession
         self.currentAccountID = currentAccountID
     }
 
@@ -25,6 +28,7 @@ final class GRDBChatMessageStore: ChatMessagePersisting {
     private func save(_ messages: [ChatMessage], accountID: String, session: ChatMessageCacheSession?, repairIdentities: Bool = false) async throws {
         guard !messages.isEmpty else { return }
         try await database.dbPool.write { db in
+            try self.localSession?.requireCurrent(in: db)
             guard messages.allSatisfy({ session?.isValid(roomID: $0.roomID) ?? true }) else { throw CancellationError() }
             for incoming in messages {
                 if repairIdentities, incoming.seq > 0 {

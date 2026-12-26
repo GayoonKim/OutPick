@@ -96,7 +96,7 @@
       "kind": "xcresult",
       "requiredTests": [
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
         "AppRuntimeConfigurationTests/bundledRuntimeUsesApprovedKakaoFingerprint()",
         "AppRuntimeConfigurationTests/developmentConfigurationAcceptsOnlyDevelopmentBoundaries()",
