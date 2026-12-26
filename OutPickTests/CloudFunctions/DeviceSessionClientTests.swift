@@ -127,6 +127,36 @@ struct DeviceSessionClientTests {
     }
 
     @MainActor
+    @Test func showsLogoutFailureAfterRetryAlertIsDismissed() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let screen = UIViewController()
+        let tab = UITabBarController()
+        tab.viewControllers = [UINavigationController(rootViewController: screen)]
+        window.rootViewController = tab
+        window.makeKeyAndVisible()
+        defer {
+            tab.dismiss(animated: false)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        let coordinator = try AppCompositionRoot.makeCoordinator(window: window, makeDatabase: TemporaryAppDatabase.make)
+        let retry = UIAlertController(title: "로그아웃 상태 확인", message: nil, preferredStyle: .alert)
+        retry.addAction(UIAlertAction(title: "다시 시도", style: .default))
+        await withCheckedContinuation { continuation in
+            screen.present(retry, animated: false) { continuation.resume() }
+        }
+        try #require(AlertManager.topViewController(base: tab) === retry)
+
+        await coordinator.resumeAfterFailedLogout(dismissing: retry)
+        let failure = try #require(AlertManager.topViewController(base: tab) as? UIAlertController)
+        #expect(failure !== retry)
+        #expect(retry.presentingViewController == nil)
+        #expect(failure.title == "로그아웃 실패")
+        #expect(failure.actions.map(\.title) == ["확인"])
+    }
+
+    @MainActor
     @Test func refreshesOpenDeviceListFromLoginNotice() async throws {
         let transport = SessionTransport(confirmation: "active", state: "active")
         transport.deviceCount = 1

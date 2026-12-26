@@ -429,14 +429,18 @@ final class AppCoordinator {
         logoutReconnect = nil
         logoutRouteID = nil
         window.rootViewController?.view.isUserInteractionEnabled = true
-        logoutRetryAlert?.dismiss(animated: false)
+        let retryAlert = logoutRetryAlert
         logoutRetryAlert = nil
-        if status == .ended {
-            if LoginManager.shared.hasAuthenticatedIdentity { LoginManager.shared.logout() }
+        guard status == .active, window.windowScene?.activationState == .foregroundActive else {
+            retryAlert?.dismiss(animated: false)
+            if status == .ended, LoginManager.shared.hasAuthenticatedIdentity { LoginManager.shared.logout() }
             return
         }
-        guard status == .active else { return }
-        guard window.windowScene?.activationState == .foregroundActive else { return }
+        await resumeAfterFailedLogout(dismissing: retryAlert)
+    }
+
+    func resumeAfterFailedLogout(dismissing retryAlert: UIAlertController?) async {
+        retryAlert?.dismiss(animated: false)
         await resumeForegroundSession(confirmed: true)
         guard !isShowingLogin else { return }
         showLogoutFailure()
