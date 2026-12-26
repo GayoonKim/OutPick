@@ -440,10 +440,22 @@ final class AppCoordinator {
     }
 
     func resumeAfterFailedLogout(dismissing retryAlert: UIAlertController?) async {
-        retryAlert?.dismiss(animated: false)
+        let routeID = authenticatedRouteID
+        let generation = sceneGeneration
+        async let dismissal: Void = dismissLogoutRetryAlert(retryAlert)
         await resumeForegroundSession(confirmed: true)
-        guard !isShowingLogin else { return }
+        await dismissal
+        guard routeID == authenticatedRouteID, generation == sceneGeneration, logoutRouteID == nil,
+              !isShowingLogin, window.windowScene?.activationState == .foregroundActive else { return }
         showLogoutFailure()
+    }
+
+    private func dismissLogoutRetryAlert(_ retryAlert: UIAlertController?) async {
+        guard let retryAlert else { return }
+        // 닫히는 안내창이 새 안내의 표시 대상으로 선택되지 않도록 완료를 기다린다.
+        await withCheckedContinuation { continuation in
+            retryAlert.dismiss(animated: false) { continuation.resume() }
+        }
     }
 
     private func showLogoutFailure() {
