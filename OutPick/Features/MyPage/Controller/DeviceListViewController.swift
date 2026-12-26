@@ -36,6 +36,10 @@ final class DeviceListViewController: UITableViewController {
         Task { await viewModel.load() }
     }
 
+    func refreshAfterLogin() {
+        Task { await viewModel.load(afterLogin: true) }
+    }
+
     private func render() {
         tableView.reloadData()
         tableView.isUserInteractionEnabled = !viewModel.isLoading

@@ -58,6 +58,11 @@ final class MyPageCoordinator {
     }
 
     static func showDevices(from presenter: UIViewController, sessions: DeviceSessionClient) {
+        if let navigation = presenter.presentedViewController as? UINavigationController,
+           let list = navigation.topViewController as? DeviceListViewController {
+            list.refreshAfterLogin()
+            return
+        }
         let list = DeviceListViewController(viewModel: DeviceListViewModel(sessions: sessions))
         presenter.present(UINavigationController(rootViewController: list), animated: true)
     }

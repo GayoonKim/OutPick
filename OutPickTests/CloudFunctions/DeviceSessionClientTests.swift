@@ -162,8 +162,37 @@ struct DeviceSessionClientTests {
         #expect(list.tableView.numberOfRows(inSection: 0) == 2)
     }
 
+    @MainActor
+    @Test func refreshesOnceAfterAnEarlierDeviceListRequestFinishes() async {
+        let transport = SessionTransport(confirmation: "active", state: "active")
+        let viewModel = DeviceListViewModel(sessions: DeviceSessionClient(transport: transport))
+        await viewModel.load()
+        let visibleDevices = viewModel.devices
+        transport.deviceCount = 1
+        transport.beforeListResponse = { @MainActor in
+            if transport.calls.count == 2 {
+                // 이전 목록을 받은 직후 새 로그인 알림을 연속으로 선택한다.
+                transport.deviceCount = 2
+                transport.otherVersion = 3
+                await viewModel.load(afterLogin: true)
+                await viewModel.load(afterLogin: true)
+                #expect(transport.calls.count == 2)
+            }
+            // 후속 조회가 끝날 때까지 화면에 표시한 행을 유지한다.
+            #expect(viewModel.devices == visibleDevices)
+            #expect(viewModel.isLoading)
+        }
+        await viewModel.load()
+        transport.beforeListResponse = nil
+        #expect(transport.calls == ["listDeviceSessions", "listDeviceSessions", "listDeviceSessions"])
+        #expect(viewModel.devices.map(\.version) == [3, 1])
+        #expect(!viewModel.isLoading)
+    }
+
     private final class SessionTransport: CloudFunctionsTransporting {
+        var beforeListResponse: (() async -> Void)?
         var deviceCount = 2
+        var otherVersion = 2
         var loseLogoutResponse = false
         private(set) var endedVersions: [Int?] = []
         private let confirmation: String?
@@ -181,9 +210,11 @@ struct DeviceSessionClientTests {
             if name == "listDeviceSessions" {
                 let rows: [[String: Any]] = [
                     ["deviceID": "A", "version": 1, "isCurrent": true, "createdAtMillis": 1000],
-                    ["deviceID": "B", "version": 2, "isCurrent": false, "createdAtMillis": 2000]
+                    ["deviceID": "B", "version": otherVersion, "isCurrent": false, "createdAtMillis": 2000]
                 ]
-                return ["sessions": Array(rows.prefix(deviceCount))]
+                let snapshot = Array(rows.prefix(deviceCount))
+                await beforeListResponse?()
+                return ["sessions": snapshot]
             }
             if name == "endDeviceSession" {
                 if loseLogoutResponse { throw URLError(.timedOut) }
