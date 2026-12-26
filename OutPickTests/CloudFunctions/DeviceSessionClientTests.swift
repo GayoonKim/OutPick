@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UIKit
 @testable import OutPick
 
 struct DeviceSessionClientTests {
@@ -125,7 +126,44 @@ struct DeviceSessionClientTests {
         #expect(transport.endedVersions == [2, nil])
     }
 
+    @MainActor
+    @Test func refreshesOpenDeviceListFromLoginNotice() async throws {
+        let transport = SessionTransport(confirmation: "active", state: "active")
+        transport.deviceCount = 1
+        let client = DeviceSessionClient(transport: transport)
+        let presenter = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = presenter
+        window.makeKeyAndVisible()
+        defer {
+            presenter.dismiss(animated: false)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        let viewModel = DeviceListViewModel(sessions: client)
+        let list = DeviceListViewController(viewModel: viewModel)
+        let navigation = UINavigationController(rootViewController: list)
+        await withCheckedContinuation { continuation in
+            presenter.present(navigation, animated: false) { continuation.resume() }
+        }
+        for _ in 0..<100 where viewModel.devices.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(viewModel.devices.map(\.version) == [1])
+
+        transport.deviceCount = 2
+        MyPageCoordinator.showDevices(from: presenter, sessions: client)
+        for _ in 0..<100 where viewModel.devices.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(presenter.presentedViewController === navigation)
+        #expect(transport.calls == ["listDeviceSessions", "listDeviceSessions"])
+        #expect(viewModel.devices.map(\.version) == [2, 1])
+        #expect(list.tableView.numberOfRows(inSection: 0) == 2)
+    }
+
     private final class SessionTransport: CloudFunctionsTransporting {
+        var deviceCount = 2
         var loseLogoutResponse = false
         private(set) var endedVersions: [Int?] = []
         private let confirmation: String?
@@ -145,7 +183,7 @@ struct DeviceSessionClientTests {
                     ["deviceID": "A", "version": 1, "isCurrent": true, "createdAtMillis": 1000],
                     ["deviceID": "B", "version": 2, "isCurrent": false, "createdAtMillis": 2000]
                 ]
-                return ["sessions": rows]
+                return ["sessions": Array(rows.prefix(deviceCount))]
             }
             if name == "endDeviceSession" {
                 if loseLogoutResponse { throw URLError(.timedOut) }
