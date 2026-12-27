@@ -22,13 +22,8 @@ final class RoomSearchViewModel {
         var errorMessage: String?
     }
 
-    private enum Keys {
-        static let recentSearches = "recentSearches"
-        static let isRecentSearchEnabled = "isRecentSearchEnabled"
-    }
-
     private let useCase: RoomSearchUseCaseProtocol
-    private let userDefaults: UserDefaults
+    private let recentSearchSession: RoomRecentSearchStore.Session?
     private let pageSize: Int
     private var cancellables = Set<AnyCancellable>()
     private var searchTask: Task<Void, Never>?
@@ -44,11 +39,11 @@ final class RoomSearchViewModel {
 
     init(
         useCase: RoomSearchUseCaseProtocol,
-        userDefaults: UserDefaults = .standard,
+        recentSearchSession: RoomRecentSearchStore.Session?,
         pageSize: Int = 30
     ) {
         self.useCase = useCase
-        self.userDefaults = userDefaults
+        self.recentSearchSession = recentSearchSession
         self.pageSize = pageSize
         self.state = State()
     }
@@ -71,35 +66,40 @@ final class RoomSearchViewModel {
     }
 
     func loadInitialState() {
-        state.isRecentSearchEnabled = userDefaults.object(forKey: Keys.isRecentSearchEnabled) as? Bool ?? true
-        state.recentSearches = userDefaults.stringArray(forKey: Keys.recentSearches) ?? []
+        let history = recentSearchSession?.load()
+        state.isRecentSearchEnabled = history?.enabled ?? false
+        state.recentSearches = history?.searches ?? []
     }
 
     func setRecentSearchEnabled(_ enabled: Bool) {
-        state.isRecentSearchEnabled = enabled
-        userDefaults.set(enabled, forKey: Keys.isRecentSearchEnabled)
-
-        if !enabled {
-            state.recentSearches = []
-            userDefaults.removeObject(forKey: Keys.recentSearches)
-        }
+        guard var history = recentSearchSession?.load() else { return }
+        history.enabled = enabled
+        if !enabled { history.searches = [] }
+        saveHistory(history)
     }
 
     func removeRecentSearch(at index: Int) {
-        guard state.recentSearches.indices.contains(index) else { return }
-        state.recentSearches.remove(at: index)
-        userDefaults.set(state.recentSearches, forKey: Keys.recentSearches)
+        guard state.recentSearches.indices.contains(index),
+              var history = recentSearchSession?.load() else { return }
+        history.searches.removeAll { $0 == state.recentSearches[index] }
+        saveHistory(history)
     }
 
     func recordRecentSearch(_ keyword: String) {
         let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard state.isRecentSearchEnabled, !text.isEmpty else { return }
+        guard !text.isEmpty, var history = recentSearchSession?.load(), history.enabled else { return }
 
-        if let idx = state.recentSearches.firstIndex(of: text) {
-            state.recentSearches.remove(at: idx)
+        if let idx = history.searches.firstIndex(of: text) {
+            history.searches.remove(at: idx)
         }
-        state.recentSearches.insert(text, at: 0)
-        userDefaults.set(state.recentSearches, forKey: Keys.recentSearches)
+        history.searches.insert(text, at: 0)
+        saveHistory(history)
+    }
+
+    private func saveHistory(_ history: RoomRecentSearchStore.History) {
+        recentSearchSession?.save(history)
+        state.isRecentSearchEnabled = history.enabled
+        state.recentSearches = history.searches
     }
 
     func submitSearchText(_ keyword: String) {
@@ -181,7 +181,7 @@ final class RoomSearchViewModel {
     }
 
     func selectRecentSearch(at index: Int) -> String? {
-        guard state.recentSearches.indices.contains(index) else { return nil }
+        guard state.recentSearches.indices.contains(index), recentSearchSession?.load() != nil else { return nil }
         let text = state.recentSearches[index]
         recordRecentSearch(text)
         return text

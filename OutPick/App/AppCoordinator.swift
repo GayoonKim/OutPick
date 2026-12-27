@@ -25,6 +25,7 @@ final class AppCoordinator {
     private let currentUserSessionStore: CurrentUserSessionStore
     private let currentUserStylePreferenceStore: CurrentUserStylePreferenceStore
     private let currentUserProvider: any CurrentUserProviding
+    private let recentSearchStore: RoomRecentSearchStore
     private let realtimeSocketService: RealtimeSocketService
     private let avatarImageManager: AvatarImageManaging
     private let appSessionRuntime: AppSessionRuntime
@@ -88,6 +89,7 @@ final class AppCoordinator {
         currentUserSessionStore: CurrentUserSessionStore,
         currentUserStylePreferenceStore: CurrentUserStylePreferenceStore,
         currentUserProvider: any CurrentUserProviding,
+        recentSearchStore: RoomRecentSearchStore,
         realtimeSocketService: RealtimeSocketService,
         avatarImageManager: AvatarImageManaging,
         appSessionRuntime: AppSessionRuntime,
@@ -118,6 +120,7 @@ final class AppCoordinator {
         self.currentUserSessionStore = currentUserSessionStore
         self.currentUserStylePreferenceStore = currentUserStylePreferenceStore
         self.currentUserProvider = currentUserProvider
+        self.recentSearchStore = recentSearchStore
         self.realtimeSocketService = realtimeSocketService
         self.avatarImageManager = avatarImageManager
         self.appSessionRuntime = appSessionRuntime
@@ -851,6 +854,7 @@ final class AppCoordinator {
             joinedRoomsStore: joinedRoomsStore,
             joinedRoomsRuntime: appSessionRuntime,
             currentUserProvider: currentUserProvider,
+            recentSearchStore: recentSearchStore,
             networkStatusProvider: network,
             realtimeSocketService: realtimeSocketService,
             avatarImageManager: avatarImageManager,

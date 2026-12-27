@@ -91,6 +91,7 @@ enum AppCompositionRoot {
             transport: cloudFunctionsTransport
         )
         let accountDeletionReceiptStore = AccountDeletionReceiptStore()
+        let recentSearchStore = RoomRecentSearchStore()
         let accountDeletionLocalDataScrubber = AccountDeletionLocalDataScrubber(
             database: appDatabase,
             avatarImages: avatarImageManager
@@ -181,6 +182,7 @@ enum AppCompositionRoot {
             currentUserSessionStore: currentUserSessionStore,
             currentUserStylePreferenceStore: currentUserStylePreferenceStore,
             currentUserProvider: currentUserProvider,
+            recentSearchStore: recentSearchStore,
             realtimeSocketService: realtimeSocketService,
             avatarImageManager: avatarImageManager,
             appSessionRuntime: appSessionRuntime,

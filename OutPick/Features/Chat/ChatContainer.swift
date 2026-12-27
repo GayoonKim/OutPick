@@ -64,6 +64,7 @@ final class ChatContainer {
         }
         chatControllers.removeAllObjects()
         chatRoomSearchSessionUseCase.stop()
+        recentSearchSession?.invalidate()
         messageCacheSession.invalidate()
         originalFiles.invalidateSession()
         chatVideoPlaybackResolver.invalidateSession()
@@ -94,6 +95,7 @@ final class ChatContainer {
     private let joinedRoomsUseCase: JoinedRoomsUseCaseProtocol
     private let chatVisibleUnreadUseCase: any ChatVisibleUnreadUseCaseProtocol
     private let roomSearchUseCase: RoomSearchUseCaseProtocol
+    private let recentSearchSession: RoomRecentSearchStore.Session?
     private let chatRoomMessageUseCase: ChatRoomMessageUseCaseProtocol
     private let chatMessageSendingRepository: ChatMessageSendingRepositoryProtocol
     private let chatMediaMessageSendingRepository: ChatMediaMessageSendingRepositoryProtocol
@@ -129,6 +131,7 @@ final class ChatContainer {
         joinedRoomsStore: JoinedRoomsSessionStoring,
         joinedRoomsRuntime: JoinedRoomsSessionRuntimeHandling,
         currentUserProvider: CurrentUserProviding,
+        recentSearchStore: RoomRecentSearchStore,
         networkStatusProvider: NetworkStatusProviding = NWPathNetworkStatusProvider(),
         realtimeSocketService: RealtimeSocketService,
         avatarImageManager: AvatarImageManaging,
@@ -161,6 +164,7 @@ final class ChatContainer {
         )
         self.attachmentImageLoader = attachmentImageLoader
         self.originalFileAccountID = currentUserProvider.canonicalUserID
+        self.recentSearchSession = recentSearchStore.beginSession(accountID: originalFileAccountID)
         let originalFiles = ChatOriginalFileService(
             accountID: currentUserProvider.canonicalUserID,
             store: .shared,
@@ -387,7 +391,7 @@ final class ChatContainer {
     }
 
     func makeRoomSearchViewModel() -> RoomSearchViewModel {
-        RoomSearchViewModel(useCase: roomSearchUseCase)
+        RoomSearchViewModel(useCase: roomSearchUseCase, recentSearchSession: recentSearchSession)
     }
 
     func makeChatRoomViewModel(room: ChatRoom) -> ChatRoomViewModel {

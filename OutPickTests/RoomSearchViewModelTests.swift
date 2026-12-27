@@ -11,6 +11,123 @@ import Testing
 
 struct RoomSearchViewModelTests {
     @MainActor
+    @Test func switchingAccountsKeepsEachRecentSearchListPrivate() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let first = openSearch(store, accountID: "A")
+        first.recordRecentSearch("tata")
+
+        let second = openSearch(store, accountID: "B")
+        #expect(second.state.recentSearches.isEmpty)
+        second.recordRecentSearch("QA-G-A1")
+
+        let returned = openSearch(RoomRecentSearchStore(defaults: defaults), accountID: "A")
+        #expect(returned.state.recentSearches == ["tata"])
+        #expect(openSearch(store, accountID: "B").state.recentSearches == ["QA-G-A1"])
+    }
+
+    @MainActor
+    @Test func disablingSearchOnlyClearsTheCurrentAccount() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let a = openSearch(store, accountID: "A")
+        a.recordRecentSearch("first")
+        a.recordRecentSearch("second")
+        a.recordRecentSearch(" first ")
+        #expect(a.state.recentSearches == ["first", "second"])
+        a.removeRecentSearch(at: 1)
+        #expect(a.state.recentSearches == ["first"])
+        let b = openSearch(store, accountID: "B")
+        b.recordRecentSearch("other")
+        b.setRecentSearchEnabled(false)
+        b.recordRecentSearch("ignored")
+        #expect(b.state.recentSearches.isEmpty)
+        #expect(openSearch(store, accountID: "A").state.recentSearches == ["first"])
+        let resumed = openSearch(store, accountID: "B")
+        #expect(!resumed.state.isRecentSearchEnabled)
+        #expect(resumed.state.recentSearches.isEmpty)
+        resumed.setRecentSearchEnabled(true)
+        resumed.recordRecentSearch("new")
+        #expect(openSearch(store, accountID: "B").state.recentSearches == ["new"])
+    }
+
+    @MainActor
+    @Test func legacySearchesAreDiscardedAndDisabledDefaultSurvivesRestarts() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["unowned"], forKey: "recentSearches")
+        defaults.set(false, forKey: "isRecentSearchEnabled")
+        let a = openSearch(RoomRecentSearchStore(defaults: defaults), accountID: "A")
+        #expect(!a.state.isRecentSearchEnabled)
+        #expect(a.state.recentSearches.isEmpty)
+        #expect(defaults.object(forKey: "recentSearches") == nil)
+        #expect(defaults.object(forKey: "isRecentSearchEnabled") == nil)
+        a.setRecentSearchEnabled(true)
+        a.recordRecentSearch("new")
+        let restarted = RoomRecentSearchStore(defaults: defaults)
+        let b = openSearch(restarted, accountID: "B")
+        #expect(!b.state.isRecentSearchEnabled)
+        #expect(b.state.recentSearches.isEmpty)
+        let returned = openSearch(restarted, accountID: "A")
+        #expect(returned.state.isRecentSearchEnabled)
+        #expect(returned.state.recentSearches == ["new"])
+    }
+
+    @MainActor
+    @Test func staleScreensCannotRestoreHistoryAfterSwitchOrDeletion() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let first = openSearch(store, accountID: "A")
+        first.recordRecentSearch("old")
+        let b = openSearch(store, accountID: "B")
+        b.recordRecentSearch("other")
+        let returned = openSearch(store, accountID: "A")
+        returned.removeRecentSearch(at: 0)
+        returned.recordRecentSearch("new")
+        first.setRecentSearchEnabled(false)
+        first.recordRecentSearch("late")
+        first.removeRecentSearch(at: 0)
+        #expect(first.selectRecentSearch(at: 0) == nil)
+        let saved = openSearch(store, accountID: "A")
+        #expect(saved.state.recentSearches == ["new"])
+        store.removeHistory(accountID: "A")
+        saved.recordRecentSearch("late")
+        #expect(openSearch(store, accountID: "A").state.recentSearches.isEmpty)
+        #expect(openSearch(store, accountID: "B").state.recentSearches == ["other"])
+    }
+
+    @MainActor
+    @Test func missingAccountCannotUseSharedKeys() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["unowned"], forKey: "recentSearches")
+        let viewModel = openSearch(RoomRecentSearchStore(defaults: defaults), accountID: " ")
+        viewModel.setRecentSearchEnabled(true)
+        viewModel.recordRecentSearch("new")
+        #expect(viewModel.state.recentSearches.isEmpty)
+        #expect(defaults.stringArray(forKey: "recentSearches") == ["unowned"])
+    }
+
+    @MainActor
+    private func openSearch(_ store: RoomRecentSearchStore, accountID: String) -> RoomSearchViewModel {
+        let viewModel = RoomSearchViewModel(
+            useCase: RoomSearchUseCaseSpy(),
+            recentSearchSession: store.beginSession(accountID: accountID)
+        )
+        viewModel.loadInitialState()
+        return viewModel
+    }
+
+    @MainActor
     @Test func latestSearchResultWinsWhenQueriesChangeQuickly() async throws {
         let firstRoom = makeRoom(id: "room-a", name: "Alpha")
         let latestRoom = makeRoom(id: "room-ab", name: "Alpha Beta")
@@ -22,7 +139,7 @@ struct RoomSearchViewModelTests {
             }
             return RoomSearchPage(rooms: [latestRoom], hasMore: false)
         }
-        let viewModel = RoomSearchViewModel(useCase: useCase)
+        let viewModel = RoomSearchViewModel(useCase: useCase, recentSearchSession: nil)
 
         viewModel.submitSearchText("a")
         viewModel.submitSearchText("ab")
@@ -42,7 +159,7 @@ struct RoomSearchViewModelTests {
         useCase.searchHandler = { _, _, _ in
             RoomSearchPage(rooms: [room], hasMore: true)
         }
-        let viewModel = RoomSearchViewModel(useCase: useCase)
+        let viewModel = RoomSearchViewModel(useCase: useCase, recentSearchSession: nil)
 
         viewModel.submitSearchText("denim")
         try await waitUntil {
@@ -70,7 +187,7 @@ struct RoomSearchViewModelTests {
             try await Task.sleep(nanoseconds: 100_000_000)
             return RoomSearchPage(rooms: [firstRoom, secondRoom], hasMore: false)
         }
-        let viewModel = RoomSearchViewModel(useCase: useCase)
+        let viewModel = RoomSearchViewModel(useCase: useCase, recentSearchSession: nil)
 
         viewModel.submitSearchText("style")
         try await waitUntil {
