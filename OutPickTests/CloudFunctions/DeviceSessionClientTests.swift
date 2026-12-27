@@ -38,10 +38,33 @@ struct DeviceSessionClientTests {
     @Test func pendingDeletionAllowsOnlyTheCancellationRoute() async throws {
         let transport = SessionTransport(confirmation: nil, state: "deletionPending")
         let client = DeviceSessionClient(transport: transport)
-        try await client.confirm(allowPendingDeletion: true)
+        #expect(try await client.confirm(allowPendingDeletion: true) == .deletionPending)
         #expect(try await client.status() == .deletionPending)
         #expect(try await client.isActive() == false)
         await #expect(throws: URLError.self) { try await client.confirm() }
+    }
+
+    @MainActor
+    @Test func firstPendingConfirmationClearsOnlyTheAuthenticatedAccount() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        store.beginSession(accountID: "a")?.save(.init(searches: ["old"], enabled: true))
+        store.beginSession(accountID: "b")?.save(.init(enabled: false))
+        let transport = SessionTransport(confirmation: nil, state: "deletionPending")
+        let repository = DefaultSocialAuthRepository.live(
+            transport: transport, onPendingDeletion: store.recordConfirmedDeletion
+        )
+        let client = DeviceSessionClient(transport: transport)
+        try await repository.confirmLogin(client, accountID: "a")
+        #expect(transport.calls == ["confirmDeviceSession", "getDeviceSessionState"])
+        #expect(store.beginSession(accountID: "a")?.load() == .init(enabled: true))
+        #expect(store.beginSession(accountID: "b")?.load() == .init(enabled: false))
+
+        let active = SessionTransport(confirmation: "active", state: "active")
+        try await repository.confirmLogin(DeviceSessionClient(transport: active), accountID: "b")
+        #expect(store.beginSession(accountID: "b")?.load() == .init(enabled: false))
     }
 
     @Test func lostLogoutResponseRequiresServerConfirmation() async {

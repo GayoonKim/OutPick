@@ -95,7 +95,8 @@ struct DeviceSessionClient {
         )
     }
 
-    func confirm(allowPendingDeletion: Bool = false) async throws {
+    @discardableResult
+    func confirm(allowPendingDeletion: Bool = false) async throws -> Status {
         let response: [String: Any]
         do {
             response = try await transport.call("confirmDeviceSession", data: [:])
@@ -103,11 +104,12 @@ struct DeviceSessionClient {
             // 응답을 받지 못해도 서버에서 이미 확정됐을 수 있습니다.
             let current = try await status()
             guard current == .active || (allowPendingDeletion && current == .deletionPending) else { throw error }
-            return
+            return current
         }
         guard try CloudFunctionResponseDecoder(dictionary: response).string("state") == "active" else {
             throw DeviceSessionError.sessionNotActive
         }
+        return .active
     }
 
     func isActive() async throws -> Bool {

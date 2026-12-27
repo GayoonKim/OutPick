@@ -84,14 +84,15 @@ enum AppCompositionRoot {
         let checkNicknameAvailabilityUseCase = CheckNicknameAvailabilityUseCase(
             mutationRepository: profileMutationRepository
         )
+        let recentSearchStore = RoomRecentSearchStore()
         let socialAuthRepository = DefaultSocialAuthRepository.live(
-            transport: cloudFunctionsTransport
+            transport: cloudFunctionsTransport,
+            onPendingDeletion: recentSearchStore.recordConfirmedDeletion
         )
         let accountDeletionRepository = CloudFunctionsAccountDeletionRepository(
             transport: cloudFunctionsTransport
         )
         let accountDeletionReceiptStore = AccountDeletionReceiptStore()
-        let recentSearchStore = RoomRecentSearchStore()
         let accountDeletionLocalDataScrubber = AccountDeletionLocalDataScrubber(
             database: appDatabase,
             avatarImages: avatarImageManager

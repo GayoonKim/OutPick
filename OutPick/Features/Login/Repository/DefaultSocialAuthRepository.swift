@@ -37,22 +37,27 @@ final class DefaultSocialAuthRepository:
     SocialAuthRepositoryProtocol,
     AccountDeletionReauthenticating {
     private let kakaoAuthBridge: any KakaoAuthBridgeCalling
+    private let onPendingDeletion: @MainActor (String) -> Void
     let deviceSessions: DeviceSessionClient?
 
     init(
         kakaoAuthBridge: any KakaoAuthBridgeCalling,
-        deviceSessions: DeviceSessionClient? = nil
+        deviceSessions: DeviceSessionClient? = nil,
+        onPendingDeletion: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.kakaoAuthBridge = kakaoAuthBridge
         self.deviceSessions = deviceSessions
+        self.onPendingDeletion = onPendingDeletion
     }
 
     static func live(
-        transport: any CloudFunctionsTransporting = FirebaseCloudFunctionsTransport()
+        transport: any CloudFunctionsTransporting = FirebaseCloudFunctionsTransport(),
+        onPendingDeletion: @escaping @MainActor (String) -> Void = { _ in }
     ) -> DefaultSocialAuthRepository {
         DefaultSocialAuthRepository(
             kakaoAuthBridge: CloudFunctionsKakaoAuthBridgeClient(transport: transport),
-            deviceSessions: DeviceSessionClient.isEnabled ? DeviceSessionClient(transport: transport) : nil
+            deviceSessions: DeviceSessionClient.isEnabled ? DeviceSessionClient(transport: transport) : nil,
+            onPendingDeletion: onPendingDeletion
         )
     }
 
@@ -186,8 +191,15 @@ final class DefaultSocialAuthRepository:
             throw DeviceSessionError.identityChanged
         }
         try await refreshIDToken(for: sessionUser)
-        if confirmImmediately { try await deviceSessions.confirm(allowPendingDeletion: true) }
+        if confirmImmediately { try await confirmLogin(deviceSessions, accountID: original.identityKey) }
         return original
+    }
+
+    @MainActor
+    func confirmLogin(_ sessions: DeviceSessionClient, accountID: String) async throws {
+        if try await sessions.confirm(allowPendingDeletion: true) == .deletionPending {
+            onPendingDeletion(accountID)
+        }
     }
 
     @MainActor
@@ -469,7 +481,7 @@ final class DefaultSocialAuthRepository:
         }
         if let deviceSessions {
             try await refreshIDToken(for: firebaseUser)
-            if confirmImmediately { try await deviceSessions.confirm(allowPendingDeletion: true) }
+            if confirmImmediately { try await confirmLogin(deviceSessions, accountID: bridge.identityKey) }
         }
 
         return AuthenticatedUser(

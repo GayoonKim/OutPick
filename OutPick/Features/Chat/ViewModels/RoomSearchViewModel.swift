@@ -181,8 +181,10 @@ final class RoomSearchViewModel {
     }
 
     func selectRecentSearch(at index: Int) -> String? {
-        guard state.recentSearches.indices.contains(index), recentSearchSession?.load() != nil else { return nil }
+        guard state.recentSearches.indices.contains(index),
+              let history = recentSearchSession?.load() else { return nil }
         let text = state.recentSearches[index]
+        guard history.searches.contains(text) else { return nil }
         recordRecentSearch(text)
         return text
     }

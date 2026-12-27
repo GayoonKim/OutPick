@@ -118,6 +118,22 @@ struct RoomSearchViewModelTests {
     }
 
     @MainActor
+    @Test func selectingADeletedTermInAnotherScreenDoesNotRestoreIt() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let session = try #require(store.beginSession(accountID: "A"))
+        let first = RoomSearchViewModel(useCase: RoomSearchUseCaseSpy(), recentSearchSession: session)
+        let second = RoomSearchViewModel(useCase: RoomSearchUseCaseSpy(), recentSearchSession: session)
+        first.recordRecentSearch("old")
+        second.loadInitialState()
+        second.removeRecentSearch(at: 0)
+        #expect(first.selectRecentSearch(at: 0) == nil)
+        #expect(session.load()?.searches.isEmpty == true)
+    }
+
+    @MainActor
     @Test func interruptedCleanupOnlyRemovesTheRecordedAccountOnce() throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
