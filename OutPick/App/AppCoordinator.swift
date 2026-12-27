@@ -33,6 +33,8 @@ final class AppCoordinator {
     private var logoutCheckID: UUID?
     private var logoutReconnect: AnyCancellable?
     private weak var logoutRetryAlert: UIAlertController?
+    private weak var loginNoticeAlert: UIAlertController?
+    private var loginNoticeRetry: Task<Void, Never>?
     private let network = NWPathNetworkStatusProvider()
     private var reconnectObserver: AnyCancellable?
     private var needsForegroundRecovery = false
@@ -203,19 +205,7 @@ final class AppCoordinator {
 
     private func installForceLogoutHandler() {
         LoginManager.shared.onNewDeviceLogin = { [weak self] _ in
-            guard let self, let sessions = LoginManager.shared.deviceSessions,
-                  let presenter = AlertManager.topViewController(base: self.window.rootViewController) else { return }
-            let alert = UIAlertController(
-                title: "새 기기에서 로그인했어요",
-                message: "본인이 아니라면 로그인한 기기 목록에서 해당 기기를 로그아웃해 주세요.",
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(title: "닫기", style: .cancel))
-            alert.addAction(UIAlertAction(title: "기기 목록", style: .default) { [weak self] _ in
-                guard let self, let current = self.window.rootViewController else { return }
-                MyPageCoordinator.showDevices(from: current, sessions: sessions)
-            })
-            presenter.present(alert, animated: true)
+            self?.showNextLoginNotice()
         }
         LoginManager.shared.onDeviceSessionUnconfirmed = { [weak self] in
             guard let self, self.localChatSession != nil, self.logoutRouteID == nil else { return }
@@ -251,6 +241,51 @@ final class AppCoordinator {
                 self.showLogin(windowScene: scene)
             }
         }
+    }
+
+    private func showNextLoginNotice() {
+        let login = LoginManager.shared
+        guard let version = login.pendingLoginVersions.min(), let sessions = login.deviceSessions,
+              login.activeSessionVersion != nil, logoutRouteID == nil, loginNoticeAlert == nil,
+              let tab = mainTabController, window.rootViewController === tab,
+              window.windowScene?.activationState == .foregroundActive else { return }
+        guard let presenter = tab.activeContentViewController, presenter.viewIfLoaded?.window === window,
+              !(presenter is UIAlertController), !presenter.isBeingDismissed, !presenter.isBeingPresented,
+              presenter.presentedViewController == nil else {
+            // 시트와 다른 알림이 닫혀도 메인 탭의 viewDidAppear가 다시 호출되지 않을 수 있다.
+            guard loginNoticeRetry == nil else { return }
+            loginNoticeRetry = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.loginNoticeRetry = nil
+                self.showNextLoginNotice()
+            }
+            return
+        }
+        let alert = UIAlertController(
+            title: "새 기기에서 로그인했어요",
+            message: "본인이 아니라면 로그인한 기기 목록에서 해당 기기를 로그아웃해 주세요.",
+            preferredStyle: .alert
+        )
+        let finish: (Bool) -> Void = { [weak self, weak alert, weak tab] showDevices in
+            guard let self, let alert, let tab, self.loginNoticeAlert === alert,
+                  self.window.rootViewController === tab else { return }
+            // 화면 전환으로 사라진 안내는 다음 화면에서 다시 표시할 수 있게 남겨 둔다.
+            login.acknowledgeLoginNotice(version: version)
+            Task { @MainActor in
+                await self.dismissAlert(alert)
+                guard self.loginNoticeAlert === alert, self.window.rootViewController === tab else { return }
+                self.loginNoticeAlert = nil
+                if showDevices, let presenter = tab.activeContentViewController {
+                    MyPageCoordinator.showDevices(from: presenter, sessions: sessions)
+                }
+                self.showNextLoginNotice()
+            }
+        }
+        alert.addAction(UIAlertAction(title: "닫기", style: .cancel) { _ in finish(false) })
+        alert.addAction(UIAlertAction(title: "기기 목록", style: .default) { _ in finish(true) })
+        loginNoticeAlert = alert
+        presenter.present(alert, animated: true)
     }
 
     private func routeAfterAuthenticated() async {
@@ -448,7 +483,7 @@ final class AppCoordinator {
     func resumeAfterFailedLogout(dismissing retryAlert: UIAlertController?) async {
         let routeID = authenticatedRouteID
         let generation = sceneGeneration
-        async let dismissal: Void = dismissLogoutRetryAlert(retryAlert)
+        async let dismissal: Void = dismissAlert(retryAlert)
         await resumeForegroundSession(confirmed: true)
         await dismissal
         guard routeID == authenticatedRouteID, generation == sceneGeneration, logoutRouteID == nil,
@@ -456,11 +491,18 @@ final class AppCoordinator {
         showLogoutFailure()
     }
 
-    private func dismissLogoutRetryAlert(_ retryAlert: UIAlertController?) async {
-        guard let retryAlert else { return }
+    private func dismissAlert(_ alert: UIAlertController?) async {
+        guard let alert, alert.presentingViewController != nil else { return }
+        if alert.isBeingDismissed, let transition = alert.transitionCoordinator {
+            await withCheckedContinuation { continuation in
+                let registered = transition.animate(alongsideTransition: nil) { _ in continuation.resume() }
+                if !registered { continuation.resume() }
+            }
+            return
+        }
         // 닫히는 안내창이 새 안내의 표시 대상으로 선택되지 않도록 완료를 기다린다.
         await withCheckedContinuation { continuation in
-            retryAlert.dismiss(animated: false) { continuation.resume() }
+            alert.dismiss(animated: false) { continuation.resume() }
         }
     }
 
@@ -577,6 +619,7 @@ final class AppCoordinator {
             myPageContainer: makeMyPageContainer()
         )
         self.mainTabController = tab
+        tab.onDidAppear = { [weak self] in self?.showNextLoginNotice() }
 
         setRoot(tab, animated: true)
         if let initialTabIndex {
@@ -784,6 +827,9 @@ final class AppCoordinator {
 
     @MainActor
     func setRoot(_ vc: UIViewController, animated: Bool) {
+        loginNoticeRetry?.cancel()
+        loginNoticeRetry = nil
+        loginNoticeAlert = nil
         if animated {
             UIView.transition(with: window, duration: 0.2, options: .transitionCrossDissolve) {
                 self.window.rootViewController = vc
@@ -939,6 +985,7 @@ final class AppCoordinator {
         }
         chatContainer?.resumeMediaAfterSessionCheck()
         consumePendingNotificationRouteIfPossible()
+        showNextLoginNotice()
     }
 
     func resumeInterruptedUploads(uid: String) {

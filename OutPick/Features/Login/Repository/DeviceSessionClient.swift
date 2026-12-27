@@ -33,6 +33,7 @@ struct DeviceSessionClient {
 
     enum Status: Equatable {
         case active
+        case pending
         case ended
         case unavailable
         case deletionPending
@@ -50,12 +51,8 @@ struct DeviceSessionClient {
     }
 
     static var isEnabled: Bool {
-        #if DEBUG
         Bundle.main.bundleIdentifier == "GayoonKim.OutPick.dev"
             && (Bundle.main.object(forInfoDictionaryKey: "OUTPICK_EXPECTED_FIREBASE_PROJECT_ID") as? String) == "outpick-test"
-        #else
-        false
-        #endif
     }
 
     func begin(provider: AuthProvider, deviceID: String) async throws -> String {
@@ -125,6 +122,7 @@ struct DeviceSessionClient {
         let decoder = CloudFunctionResponseDecoder(dictionary: response)
         switch try decoder.string("state") {
         case "active": return (.active, try? decoder.int("version"))
+        case "pending": return (.pending, nil)
         case "stale": return (.ended, nil)
         case "deletionPending": return (.deletionPending, nil)
         default: return (.unavailable, nil)
@@ -159,7 +157,8 @@ struct DeviceSessionClient {
             return .ended
         } catch {
             // 종료 요청을 다시 보내기 전에 서버에서 실제로 적용된 결과를 확인한다.
-            return (try? await status()) ?? .unavailable
+            let current = try? await status()
+            return current == .pending ? .unavailable : current ?? .unavailable
         }
     }
 
@@ -176,6 +175,10 @@ struct DeviceSessionClient {
         case "committed": return .logins(versions ?? [])
         default: return .recheck
         }
+    }
+
+    static func loginNoticeKey(uid: String) -> String {
+        "OutPick.loginNotice.\(uid).\(UIDevice.persistentDeviceID)"
     }
 
     @MainActor
@@ -203,10 +206,8 @@ struct DeviceSessionClient {
                     case .recheck: onUnconfirmed()
                     case .ended: onReplacement()
                     case .logins(let versions):
-                        let key = "OutPick.loginNotice.\(uid).\(UIDevice.persistentDeviceID)"
-                        let seen = UserDefaults.standard.integer(forKey: key)
+                        let seen = UserDefaults.standard.integer(forKey: loginNoticeKey(uid: uid))
                         for version in versions.sorted() where version > seen {
-                            UserDefaults.standard.set(version, forKey: key)
                             onLogin(version)
                         }
                     }

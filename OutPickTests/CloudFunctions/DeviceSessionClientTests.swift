@@ -131,10 +131,14 @@ struct DeviceSessionClientTests {
 
     @Test func distinguishesEndedSessionFromUnconfirmedStatus() async throws {
         let ended = SessionTransport(confirmation: nil, state: "stale")
-        let unknown = SessionTransport(confirmation: nil, state: "pending")
+        let pending = SessionTransport(confirmation: nil, state: "pending")
+        let unknown = SessionTransport(confirmation: nil, state: "unknown")
         let endedStatus = try await DeviceSessionClient(transport: ended).status()
+        let pendingStatus = try await DeviceSessionClient(transport: pending).status()
         let unknownStatus = try await DeviceSessionClient(transport: unknown).status()
         #expect(endedStatus == .ended)
+        #expect(pendingStatus == .pending)
+        #expect(pending.calls == ["getDeviceSessionState"])
         #expect(unknownStatus == .unavailable)
     }
 

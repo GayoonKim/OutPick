@@ -49,6 +49,7 @@ final class LoginManager {
     @MainActor private var sessionCheckTask: Task<DeviceSessionClient.Status, Never>?
     @MainActor private var checkingSessionID: UUID?
     @MainActor private(set) var activeSessionVersion: Int?
+    private(set) var pendingLoginVersions = Set<Int>()
     private var sessionExitNotice: String?
 
     /// 강제 로그아웃이 필요할 때 AppCoordinator로 라우팅을 위임하기 위한 콜백
@@ -376,6 +377,7 @@ final class LoginManager {
         Task { @MainActor [weak self] in
             let listener = await DeviceSessionClient.observeReplacement(for: uid, onLogin: { [weak self] version in
                 guard let self, self.replacementWatchID == watchID else { return }
+                guard self.pendingLoginVersions.insert(version).inserted else { return }
                 self.onNewDeviceLogin?(version)
             }, onUnconfirmed: { [weak self] in
                 guard let self, self.replacementWatchID == watchID else { return }
@@ -393,6 +395,15 @@ final class LoginManager {
                 self.recoverSessionWatch(uid: uid, watchID: watchID)
             }
         }
+    }
+
+    @MainActor
+    func acknowledgeLoginNotice(version: Int) {
+        guard let uid = authenticatedUser?.identityKey,
+              pendingLoginVersions.remove(version) != nil else { return }
+        let key = DeviceSessionClient.loginNoticeKey(uid: uid)
+        let defaults = UserDefaults.standard
+        defaults.set(max(version, defaults.integer(forKey: key)), forKey: key)
     }
 
     @MainActor
@@ -486,6 +497,12 @@ final class LoginManager {
             handleConfirmedDeviceReplacement()
             return .ended
         }
+        if state?.status == .pending, activeSessionVersion == nil {
+            // 확정되지 않은 로그인만 정리하고 서버에 종료 요청을 보내지 않는다.
+            sessionExitNotice = "로그인이 중단됐어요. 다시 로그인해 주세요."
+            clearSessionAndNotifyForceLogout(localKakaoLogout: true)
+            return .ended
+        }
         guard let version = state?.version, version > 0 else {
             let wasActive = activeSessionVersion != nil
             activeSessionVersion = nil
@@ -540,6 +557,7 @@ final class LoginManager {
     }
 
     private func stopDeviceSessionReplacementWatch() {
+        pendingLoginVersions.removeAll()
         watchRecoveryTask?.cancel()
         watchRecoveryTask = nil
         watchRetryDelay = 1

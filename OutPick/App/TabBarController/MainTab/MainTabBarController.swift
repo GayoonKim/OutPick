@@ -17,6 +17,7 @@ final class MainTabBarController: UITabBarController {
     }
 
     var tabBuilder: (any MainTabBuilding)?
+    var onDidAppear: (() -> Void)?
 
     var activeContentViewController: UIViewController? {
         resolvedPresenter(from: selectedViewController)
@@ -35,6 +36,11 @@ final class MainTabBarController: UITabBarController {
         view.accessibilityIdentifier = "app.main.root"
         view.backgroundColor = OutPickTheme.ColorToken.backgroundBase
         configureTabBarAppearance()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        onDidAppear?()
     }
 
     override func viewDidLayoutSubviews() {
