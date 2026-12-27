@@ -100,7 +100,8 @@ enum AppCompositionRoot {
             repository: accountDeletionRepository,
             reauthenticator: socialAuthRepository,
             receiptStore: accountDeletionReceiptStore,
-            localDataScrubber: accountDeletionLocalDataScrubber
+            localDataScrubber: accountDeletionLocalDataScrubber,
+            recentSearchStore: recentSearchStore
         )
         let cancelAccountDeletionUseCase = CancelAccountDeletionUseCase(
             repository: accountDeletionRepository,

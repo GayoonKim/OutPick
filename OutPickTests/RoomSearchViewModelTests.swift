@@ -98,7 +98,7 @@ struct RoomSearchViewModelTests {
         #expect(first.selectRecentSearch(at: 0) == nil)
         let saved = openSearch(store, accountID: "A")
         #expect(saved.state.recentSearches == ["new"])
-        store.removeHistory(accountID: "A")
+        store.recordConfirmedDeletion(accountID: "A")
         saved.recordRecentSearch("late")
         #expect(openSearch(store, accountID: "A").state.recentSearches.isEmpty)
         #expect(openSearch(store, accountID: "B").state.recentSearches == ["other"])
@@ -115,6 +115,46 @@ struct RoomSearchViewModelTests {
         viewModel.recordRecentSearch("new")
         #expect(viewModel.state.recentSearches.isEmpty)
         #expect(defaults.stringArray(forKey: "recentSearches") == ["unowned"])
+    }
+
+    @MainActor
+    @Test func interruptedCleanupOnlyRemovesTheRecordedAccountOnce() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let a = openSearch(store, accountID: "A")
+        a.recordRecentSearch("old")
+        let b = openSearch(store, accountID: "B")
+        b.recordRecentSearch("other")
+        let key = "chat.recentSearch.pendingDeletionAccountID"
+        defaults.set("A", forKey: key)
+        let restarted = RoomRecentSearchStore(defaults: defaults)
+        restarted.resumePendingDeletion()
+        #expect(defaults.object(forKey: key) == nil)
+        #expect(openSearch(restarted, accountID: "B").state.recentSearches == ["other"])
+        let returned = openSearch(restarted, accountID: "A")
+        #expect(returned.state.recentSearches.isEmpty)
+        returned.recordRecentSearch("new")
+        defaults.set(true, forKey: "AccountDeletionLocalCleanupPending")
+        restarted.resumePendingDeletion()
+        #expect(openSearch(restarted, accountID: "A").state.recentSearches == ["new"])
+        #expect(openSearch(restarted, accountID: "B").state.recentSearches == ["other"])
+    }
+
+    @MainActor
+    @Test func deletionBeforeFirstSearchPreservesLegacyOptOutForOtherAccounts() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["unowned"], forKey: "recentSearches")
+        defaults.set(false, forKey: "isRecentSearchEnabled")
+        let store = RoomRecentSearchStore(defaults: defaults)
+        store.recordConfirmedDeletion(accountID: "A")
+        let b = openSearch(store, accountID: "B")
+        #expect(!b.state.isRecentSearchEnabled)
+        #expect(b.state.recentSearches.isEmpty)
+        #expect(defaults.object(forKey: "recentSearches") == nil)
     }
 
     @MainActor

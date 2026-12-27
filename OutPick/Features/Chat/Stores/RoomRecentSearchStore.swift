@@ -45,6 +45,7 @@ final class RoomRecentSearchStore {
     private let defaults: UserDefaults
     private weak var currentSession: Session?
     private let initiallyDisabledKey = "chat.recentSearch.initiallyDisabled"
+    private let pendingDeletionKey = "chat.recentSearch.pendingDeletionAccountID"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -61,13 +62,21 @@ final class RoomRecentSearchStore {
         return session
     }
 
-    func removeHistory(accountID: String) {
-        guard let key = key(for: accountID) else { return }
+    func recordConfirmedDeletion(accountID: String) {
+        guard key(for: accountID) != nil else { return }
+        defaults.set(accountID, forKey: pendingDeletionKey)
+        resumePendingDeletion()
+    }
+
+    func resumePendingDeletion() {
+        guard let accountID = defaults.string(forKey: pendingDeletionKey),
+              let key = key(for: accountID) else { return }
         if currentSession?.key == key {
             currentSession?.invalidate()
         }
         migrateLegacySettings()
         defaults.removeObject(forKey: key)
+        defaults.removeObject(forKey: pendingDeletionKey)
     }
 
     private func key(for accountID: String) -> String? {

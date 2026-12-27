@@ -154,6 +154,7 @@ final class AppCoordinator {
     @MainActor
     func start(windowScene: UIWindowScene) {
         self.currentWindowScene = windowScene
+        recentSearchStore.resumePendingDeletion()
 
         // 앱 시작 시 강제 로그아웃 콜백 설치(메인 탭/프로필 플로우에서 사용)
         installForceLogoutHandler()
@@ -264,6 +265,7 @@ final class AppCoordinator {
         let status = await LoginManager.shared.recheckDeviceSession(uid: LoginManager.shared.canonicalUserID)
         guard routeID == authenticatedRouteID else { return }
         if status == .deletionPending, let user = LoginManager.shared.authenticatedUser {
+            recentSearchStore.recordConfirmedDeletion(accountID: user.identityKey)
             showDeletionPending(receipt: try? loadAccountDeletionStatusUseCase.storedReceipt(),
                                 expectedUser: user, provider: user.provider)
             return
@@ -351,6 +353,12 @@ final class AppCoordinator {
 
             case .deletionPending:
                 print("[AppCoordinator] account deletion is pending.")
+                // 계정 문서가 캐시에서 왔을 수 있어 서버에서 확인한 경우에만 기록을 지운다.
+                let confirmed = try? await accountRepository.confirmPendingDeletion(userID: userID)
+                guard routeID == authenticatedRouteID else { return }
+                if confirmed == true {
+                    recentSearchStore.recordConfirmedDeletion(accountID: userID)
+                }
                 await MainActor.run {
                     guard let authenticatedUser = LoginManager.shared.authenticatedUser else {
                         if let scene = self.window.windowScene ?? self.currentWindowScene {

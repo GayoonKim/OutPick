@@ -135,6 +135,10 @@ struct LoadCurrentUserBootstrapUseCaseTests {
 }
 
 private final class CurrentUserAccountRepositoryFake: CurrentUserAccountRepositoryProtocol {
+    func confirmPendingDeletion(userID: String) async throws -> Bool {
+        account?.accountStatus == .deletionPending
+    }
+
     let account: UserAccount?
     private(set) var requestedUserIDs: [String] = []
 

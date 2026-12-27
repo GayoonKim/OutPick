@@ -7,6 +7,12 @@ import UIKit
 struct AccountDeletionUseCaseTests {
     @Test
     func requestRunsReauthPrepareRequestReceiptAndScrubInOrder() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        store.beginSession(accountID: Self.user.identityKey)?.save(.init(searches: ["mine"], enabled: true))
+        store.beginSession(accountID: "other")?.save(.init(enabled: false))
         let events = AccountDeletionEventRecorder()
         let repository = AccountDeletionRepositoryFake(events: events)
         let reauthenticator = AccountDeletionReauthenticatorSpy(events: events)
@@ -16,7 +22,8 @@ struct AccountDeletionUseCaseTests {
             repository: repository,
             reauthenticator: reauthenticator,
             receiptStore: receiptStore,
-            localDataScrubber: scrubber
+            localDataScrubber: scrubber,
+            recentSearchStore: store
         )
 
         let outcome = try await useCase.execute(
@@ -28,10 +35,18 @@ struct AccountDeletionUseCaseTests {
         #expect(outcome.receiptPersisted)
         #expect(outcome.localCleanupCompleted)
         #expect(outcome.receipt.provider == .google)
+        #expect(store.beginSession(accountID: Self.user.identityKey)?.load() == .init(enabled: true))
+        #expect(store.beginSession(accountID: "other")?.load() == .init(enabled: false))
     }
 
     @Test
-    func failureBeforeServerAcceptanceKeepsReceiptAndLocalDataUntouched() async {
+    func failureBeforeServerAcceptanceKeepsReceiptAndLocalDataUntouched() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let session = store.beginSession(accountID: Self.user.identityKey)
+        session?.save(.init(searches: ["mine"], enabled: true))
         let events = AccountDeletionEventRecorder()
         let repository = AccountDeletionRepositoryFake(
             events: events,
@@ -43,7 +58,8 @@ struct AccountDeletionUseCaseTests {
             repository: repository,
             reauthenticator: AccountDeletionReauthenticatorSpy(events: events),
             receiptStore: receiptStore,
-            localDataScrubber: scrubber
+            localDataScrubber: scrubber,
+            recentSearchStore: store
         )
 
         await #expect(throws: AccountDeletionTestError.failed) {
@@ -55,10 +71,17 @@ struct AccountDeletionUseCaseTests {
         #expect(events.values == ["reauth", "prepare", "request"])
         #expect(receiptStore.savedReceipt == nil)
         #expect(scrubber.scrubCount == 0)
+        #expect(session?.load()?.searches == ["mine"])
     }
 
     @Test
     func acceptedRequestReturnsPendingOutcomeEvenWhenReceiptAndScrubFail() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomRecentSearchStore(defaults: defaults)
+        let session = try #require(store.beginSession(accountID: Self.user.identityKey))
+        session.save(.init(searches: ["mine"], enabled: true))
         let events = AccountDeletionEventRecorder()
         let useCase = RequestAccountDeletionUseCase(
             repository: AccountDeletionRepositoryFake(events: events),
@@ -70,7 +93,8 @@ struct AccountDeletionUseCaseTests {
             localDataScrubber: AccountDeletionLocalDataScrubberSpy(
                 events: events,
                 scrubError: AccountDeletionTestError.failed
-            )
+            ),
+            recentSearchStore: store
         )
 
         let outcome = try await useCase.execute(
@@ -81,6 +105,8 @@ struct AccountDeletionUseCaseTests {
         #expect(outcome.receiptPersisted == false)
         #expect(outcome.localCleanupCompleted == false)
         #expect(events.values.suffix(2) == ["receipt.save", "scrub"])
+        #expect(session.load() == nil)
+        #expect(store.beginSession(accountID: Self.user.identityKey)?.load()?.searches.isEmpty == true)
     }
 
     @Test
