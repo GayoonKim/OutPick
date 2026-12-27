@@ -914,7 +914,7 @@ final class AppCoordinator {
         )
         self.chatContainer = created
         joinedRoomsStore.onConfirmedRoomExit = { [weak created] roomID in
-            created?.stopRoomVideos(roomID: roomID)
+            created?.handleConfirmedRoomExit(roomID: roomID)
         }
         return created
     }

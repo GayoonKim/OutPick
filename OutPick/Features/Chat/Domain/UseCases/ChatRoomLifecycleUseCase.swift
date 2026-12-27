@@ -96,8 +96,14 @@ final class ChatRoomLifecycleUseCase: ChatRoomLifecycleUseCaseProtocol {
     func joinRoom(roomID: String) async throws -> ChatRoom {
         guard !roomID.isEmpty else { throw FirebaseError.FailedToFetchRoom }
         guard isSessionActive else { throw CancellationError() }
-        let updatedRoom = try await chatRoomRepository.addRoomParticipantReturningRoom(roomID: roomID)
+        try await joinedRoomsStore.waitForRoomExitCleanup(roomID)
         guard isSessionActive else { throw CancellationError() }
+        let revision = joinedRoomsStore.membershipRevision(for: roomID)
+        let updatedRoom = try await chatRoomRepository.addRoomParticipantReturningRoom(roomID: roomID)
+        // 다른 화면의 미참여 확인이 먼저 끝났다면 현재 방 권한을 다시 조회한다.
+        guard isSessionActive, revision == joinedRoomsStore.membershipRevision(for: roomID) else {
+            throw CancellationError()
+        }
         chatRoomRepository.applyLocalRoomUpdate(updatedRoom)
         activateJoinedRoomRealtime(roomID: roomID)
 

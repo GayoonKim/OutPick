@@ -35,7 +35,7 @@ protocol ChatOutgoingOutboxUseCaseProtocol {
     func recordMediaCancellation(messageID: String) async throws
     func discardLocalDraft(roomID: String, messageID: String) async
     func deleteLocalFailedMessage(_ message: ChatMessage) async -> Bool
-    func cancelPendingMessages(roomID: String) async
+    @discardableResult func cancelPendingMessages(roomID: String) async -> Bool
 }
 
 protocol ChatServerConfirmedMessageReconciling {
@@ -45,6 +45,7 @@ protocol ChatServerConfirmedMessageReconciling {
 final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatServerConfirmedMessageReconciling {
     private static let failedMediaRetentionInterval: TimeInterval = 7 * 24 * 60 * 60
     private let outboxPersistence: ChatOutgoingOutboxPersisting
+    private let mediaSelections: ChatMediaSelectionRepository?
     private let messagePersistence: ChatFailedOutgoingMessagePersisting
     private let imageStorageRepository: FirebaseImageStorageRepositoryProtocol
     private let videoStorageRepository: FirebaseVideoStorageRepositoryProtocol
@@ -62,6 +63,7 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
         imageStorageRepository: FirebaseImageStorageRepositoryProtocol,
         videoStorageRepository: FirebaseVideoStorageRepositoryProtocol,
         mediaSendingRepository: ChatMediaMessageSendingRepositoryProtocol = SocketChatMediaMessageSendingRepository(),
+        mediaSelections: ChatMediaSelectionRepository? = nil,
         fileManager: FileManager = .default,
         dateProvider: @escaping () -> Date = { Date() },
         outboxRootProvider: @escaping () -> URL? = {
@@ -75,6 +77,7 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
         self.imageStorageRepository = imageStorageRepository
         self.videoStorageRepository = videoStorageRepository
         self.mediaSendingRepository = mediaSendingRepository
+        self.mediaSelections = mediaSelections
         self.fileManager = fileManager
         self.dateProvider = dateProvider
         self.outboxRootProvider = outboxRootProvider
@@ -510,16 +513,22 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
         return false
     }
 
-    func cancelPendingMessages(roomID: String) async {
-        guard let records = try? await outboxPersistence.fetchOutgoingOutboxRecords(roomID: roomID),
-              !records.isEmpty else { return }
-        try? await outboxPersistence.deleteOutgoingOutboxRecords(roomID: roomID)
-        for record in records {
-            try? await messagePersistence.deleteUnconfirmedMessage(
-                id: record.messageID,
-                inRoom: record.roomID
-            )
-            deleteLocalOutboxFiles(roomID: record.roomID, messageID: record.messageID)
+    @discardableResult
+    func cancelPendingMessages(roomID: String) async -> Bool {
+        do {
+            let records = try await outboxPersistence.fetchOutgoingOutboxRecords(roomID: roomID)
+            let pending = records.filter { $0.processingStatus != "ready" }
+            for record in pending {
+                try await messagePersistence.deleteUnconfirmedMessage(id: record.messageID, inRoom: roomID)
+                if ChatMediaSelection.decode(record) != nil {
+                    try await mediaSelections?.remove(record.messageID)
+                }
+                deleteLocalOutboxFiles(roomID: roomID, messageID: record.messageID)
+            }
+            try await outboxPersistence.deleteOutgoingOutboxRecords(messageIDs: pending.map(\.messageID))
+            return true
+        } catch {
+            return false
         }
     }
 

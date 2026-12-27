@@ -12,6 +12,26 @@ import Testing
 
 @MainActor
 struct ChatRoomViewModelMessageActionTests {
+    @Test func confirmedNonmemberInvalidatesEarlierMemberResponseEvenWithoutLocalMembership() async {
+        let store = JoinedRoomsSessionStore()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (replies, reply) = AsyncStream<ChatRoomAccessStatus>.makeStream()
+        let access = DelayedRoomAccess {
+            signal.yield()
+            return await replies.first(where: { _ in true }) ?? .closed
+        }
+        let first = makeViewModel(joinedRoomsStore: store, memberModerationUseCase: access)
+        let second = makeViewModel(joinedRoomsStore: store)
+        let pending = Task { try await first.loadMyRoomAccess() }
+        for await _ in started { break }
+        signal.finish()
+        second.confirmRoomAccess(.banned)
+        reply.yield(.member)
+        reply.finish()
+        await #expect(throws: CancellationError.self) { try await pending.value }
+        #expect(!store.contains("room-1"))
+    }
+
     @Test func lateAccessResultCannotRemoveMembershipRestoredByAnotherScreen() async throws {
         let store = JoinedRoomsSessionStore()
         store.add("room-1")

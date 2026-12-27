@@ -226,6 +226,10 @@ final class ChatRoomViewModel {
         currentUserProvider.nickname
     }
 
+    var membershipRevision: UInt64 {
+        joinedRoomsStore?.membershipRevision(for: roomID) ?? 0
+    }
+
     var isCurrentUserParticipant: Bool {
         isCurrentUserParticipant(in: room)
     }
@@ -274,6 +278,9 @@ final class ChatRoomViewModel {
         // 같은 방을 다른 화면에서 다시 참여한 경우 이전 참여 상태의 응답을 폐기한다.
         let revision = joinedRoomsStore?.membershipRevision(for: roomID)
         let status = try await memberModerationUseCase.loadMyRoomAccess(roomID: roomID)
+        if status == .member {
+            try await joinedRoomsStore?.waitForRoomExitCleanup(roomID)
+        }
         guard lifecycleUseCase.isSessionActive, revision == joinedRoomsStore?.membershipRevision(for: roomID) else {
             throw CancellationError()
         }
@@ -444,6 +451,10 @@ final class ChatRoomViewModel {
         } else {
             joinedRoomsStore?.confirmNonmember(roomID)
         }
+    }
+
+    func waitForRoomExitCleanup() async throws {
+        try await joinedRoomsStore?.waitForRoomExitCleanup(roomID)
     }
 
     func handleRoomWillAppear() {

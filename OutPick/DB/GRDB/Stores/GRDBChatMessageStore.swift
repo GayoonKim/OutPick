@@ -121,6 +121,7 @@ final class GRDBChatMessageStore: ChatMessagePersisting {
 
     func deleteUnconfirmedMessage(id messageID: String, inRoom roomID: String) async throws {
         try await database.dbPool.write { db in
+            try self.localSession?.requireCurrent(in: db)
             guard try Int.fetchOne(db, sql: "SELECT 1 FROM chatMessage WHERE roomID = ? AND id = ? AND seq > 0",
                 arguments: [roomID, messageID]) == nil else { return }
             try ChatMediaIndexSQL.deleteProjections(messageID: messageID, roomID: roomID, in: db)

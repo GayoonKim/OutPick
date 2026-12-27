@@ -106,17 +106,23 @@ final class ChatContainer {
         signedDownloads.invalidateSession()
     }
 
-    func stopRoomVideos(roomID: String) -> Task<Void, Never>? {
+    func handleConfirmedRoomExit(roomID: String) -> Task<Bool, Never>? {
         guard networkPhase != .ended else { return nil }
         signedDownloads.stopRoomVideos(roomID: roomID)
         chatVideoPlaybackResolver.stopRoomVideos(roomID: roomID)
+        var interrupted: [Task<Void, Never>] = []
         for controller in chatControllers.allObjects where controller.room?.id == roomID {
             controller.stopRoomVideos()
+            interrupted.append(contentsOf: controller.cancelRoomUploads())
         }
         let localData = persistence.roomLocalDataStore
+        let outbox = chatOutgoingOutboxUseCase
         return Task { [originalFiles] in
             let paths = (try? await localData.videoOriginalPaths(roomID: roomID)) ?? []
             await originalFiles.removeVideoOriginals(roomID: roomID, legacyPaths: paths)
+            // 앱을 다시 열었을 때 가입 목록에 방이 없어도 저장된 전송 기록은 남아 있을 수 있다.
+            for task in interrupted { await task.value }
+            return await outbox.cancelPendingMessages(roomID: roomID)
         }
     }
     private let originalFiles: ChatOriginalFileService
@@ -196,9 +202,8 @@ final class ChatContainer {
         let selectionRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ChatMediaSelections", isDirectory: true)
         let mediaLimits = ChatMediaPipelineLimits.forCurrentProcess()
-        self.mediaSelectionUseCase = ChatMediaSelectionUseCase(repository: ChatMediaSelectionRepository(
-            persistence: persistence.outboxStore, root: selectionRoot
-        ), limits: mediaLimits)
+        let selections = ChatMediaSelectionRepository(persistence: persistence.outboxStore, root: selectionRoot)
+        self.mediaSelectionUseCase = ChatMediaSelectionUseCase(repository: selections, limits: mediaLimits)
         self.firebaseRepositories = repositories
         let signedDownloads = ChatMediaSignedDownloadService(canPlayVideo: { joinedRoomsStore.canPlayVideo(in: $0) })
 #if DEBUG
@@ -340,7 +345,8 @@ final class ChatContainer {
             messagePersistence: persistence.messageStore,
             imageStorageRepository: repositories.imageStorageRepository,
             videoStorageRepository: repositories.videoStorageRepository,
-            mediaSendingRepository: SocketChatMediaMessageSendingRepository(socketManager: realtimeSocketService)
+            mediaSendingRepository: SocketChatMediaMessageSendingRepository(socketManager: realtimeSocketService),
+            mediaSelections: selections
         )
         self.chatOutgoingOutboxUseCase = chatOutgoingOutboxUseCase
         managers.messageManager.configureConfirmedMessageSaving(

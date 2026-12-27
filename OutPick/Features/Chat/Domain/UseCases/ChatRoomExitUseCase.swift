@@ -47,6 +47,7 @@ final class ChatRoomClosureAcknowledgementUseCase: ChatRoomClosureAcknowledging 
 enum ChatRoomExitError: LocalizedError, Equatable {
     case missingRoomID
     case transferUnavailable
+    case cleanupPending
 
     var errorDescription: String? {
         switch self {
@@ -54,6 +55,8 @@ enum ChatRoomExitError: LocalizedError, Equatable {
             return "방 정보를 확인할 수 없습니다."
         case .transferUnavailable:
             return "방장 권한을 이전할 수 없습니다."
+        case .cleanupPending:
+            return "이전 전송 기록을 정리하지 못했어요. 다시 시도해 주세요."
         }
     }
 }
@@ -139,7 +142,7 @@ final class DefaultChatRoomLocalExitCleaner: ChatRoomLocalExitCleaning {
         cacheSession?.invalidate(roomID: roomID)
         let cleanup = joinedRoomsStore.confirmNonmember(roomID)
         joinedRoomsRuntime.removeJoinedRoom(roomID)
-        await cleanup?.value
+        if let cleanup, !(await cleanup.value) { throw ChatRoomExitError.cleanupPending }
         guard cacheSession?.isActive != false, currentUserProvider.canonicalUserID == accountID,
               !joinedRoomsStore.contains(roomID) else { return }
         try localDataStore.cleanRoomDataAfterExit(roomID: roomID, currentUserID: accountID)
