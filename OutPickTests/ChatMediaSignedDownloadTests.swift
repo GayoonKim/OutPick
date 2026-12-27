@@ -16,7 +16,7 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
             ranges.append(request.value(forHTTPHeaderField: "Range")!)
             return ChatStorageStream { continuation in
                 if ranges.count == 1 {
-                    now.addTimeInterval(61)
+                    now.addTimeInterval(59)
                     continuation.yield(.response(HTTPURLResponse(url: request.url!, statusCode: 403,
                         httpVersion: "HTTP/1.1", headerFields: nil)!))
                     continuation.yield(.bytes(Data("<Error><Code>AccessDenied</Code><Message>Request has expired.</Message></Error>".utf8)))
@@ -92,7 +92,8 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
     func testStorageRangeRejectsWrongStartAndUnexpectedTotal() throws {
         let now = Date()
         let ticket = ChatMediaURLTicket(url: URL(string: "https://signed.invalid/media")!,
-            urlExpiresAt: now.addingTimeInterval(60), mediaExpiresAt: now.addingTimeInterval(300), generation: "123")
+            urlExpiresAt: now.addingTimeInterval(60), mediaExpiresAt: now.addingTimeInterval(300), generation: "123",
+            signedDuration: 60)
         let request = ChatStorageRange(ticket: ticket, range: 2...3, maximumSize: 4, bundleSize: nil)
         for invalid in ["bytes 1-2/4", "bytes 2-3/5", "bytes 2-2/4", "bytes 2-3/*"] {
             let response = try XCTUnwrap(HTTPURLResponse(url: ticket.url, statusCode: 206, httpVersion: "HTTP/1.1",
@@ -243,15 +244,66 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
     }
 
     func testRequestUsesOnlyIdentifiersAndVariant() async throws {
-        let now = Date()
-        let transport = MediaURLTransport(response: ["url": "https://signed.invalid/media", "generation": "123",
-            "urlExpiresAt": now.addingTimeInterval(60).timeIntervalSince1970,
-            "mediaExpiresAt": now.addingTimeInterval(600).timeIntervalSince1970])
+        let transport = MediaURLTransport(response: signedResponse(seconds: 60))
         let request = try ChatMediaURLRequest(path: "gs://ready/rooms/room/messages/message/attachments/attachment/thumbnail")
         _ = try await CloudFunctionsChatMediaURLRepository(transport: transport).issue(request)
         XCTAssertEqual(transport.name, "issueChatMediaURL")
         XCTAssertEqual(transport.data as? [String: String], ["roomID": "room", "messageID": "message", "attachmentID": "attachment", "variant": "thumbnail"])
         XCTAssertThrowsError(try ChatMediaURLRequest(path: "https://arbitrary.invalid/image"))
+    }
+
+    private func signedResponse(seconds: Int) -> [String: Any] {
+        let start = Date(timeIntervalSince1970: 1_767_225_600)
+        return [
+            "url": "https://signed.invalid/media?X-Goog-Date=20260101T000000Z&X-Goog-Expires=\(seconds)",
+            "generation": "123",
+            "urlExpiresAt": start.addingTimeInterval(TimeInterval(seconds)).timeIntervalSince1970 * 1000,
+            "mediaExpiresAt": start.addingTimeInterval(600).timeIntervalSince1970 * 1000
+        ]
+    }
+
+    func testSignedLifetimeIgnoresClockSkewForOriginalAndThumbnails() async throws {
+        let start = Date(timeIntervalSince1970: 1_767_225_600)
+        let item = resource(expiry: start.addingTimeInterval(600))
+        let thumbnail = ChatOriginalResource(path: item.path.replacingOccurrences(of: "display", with: "thumbnail"),
+                                             version: item.version, mediaExpiresAt: item.mediaExpiresAt)
+        for skew in [-2.0, 2.0] {
+            for seconds in [60, 61] {
+                let response = signedResponse(seconds: seconds)
+                let repository = CloudFunctionsChatMediaURLRepository(transport: MediaURLTransport(response: response))
+                let http = MediaHTTPSpy()
+                let service = ChatMediaSignedDownloadService(repository: repository, http: http,
+                                                              now: { start.addingTimeInterval(skew) })
+                let ticket = try ChatMediaURLTicket(CloudFunctionResponseDecoder(dictionary: response))
+                do {
+                    _ = try await service.ticket(for: item)
+                    XCTAssertEqual(seconds, 60)
+                } catch {
+                    XCTAssertEqual(seconds, 61)
+                    XCTAssertEqual(error as? ChatVideoPlaybackError, .invalidResponse)
+                }
+                do {
+                    _ = try await service.downloadThumbnail(thumbnail, ticket: ticket)
+                    XCTAssertEqual(seconds, 60)
+                } catch {
+                    XCTAssertEqual(seconds, 61)
+                    XCTAssertEqual(error as? ChatVideoPlaybackError, .invalidResponse)
+                }
+                XCTAssertEqual(http.calls, seconds == 60 ? 1 : 0)
+            }
+        }
+    }
+
+    func testSignedLifetimeRejectsMissingDuplicateAndInconsistentFields() throws {
+        let valid = signedResponse(seconds: 60)
+        let url = try XCTUnwrap(valid["url"] as? String)
+        for badURL in ["https://signed.invalid/media", url + "&X-Goog-Expires=60",
+                       url.replacingOccurrences(of: "60", with: "61"),
+                       url.replacingOccurrences(of: "20260101", with: "20260231")] {
+            var response = valid
+            response["url"] = badURL
+            XCTAssertThrowsError(try ChatMediaURLTicket(CloudFunctionResponseDecoder(dictionary: response)))
+        }
     }
 
     func testConcurrentRequestsShareTicketAndAccountInvalidationRejectsLateResponse() async throws {
@@ -272,14 +324,114 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
         }
     }
 
-    func testCachedTicketIsReusedAndGenerationMismatchIsRejected() async throws {
+    func testRoomExitCancelsOnlyVideoRequestsAndRequiresRejoin() async throws {
         let now = Date()
+        let photo = resource(expiry: now.addingTimeInterval(600))
+        let video = ChatOriginalResource(path: photo.path.replacingOccurrences(of: "/attachment/", with: "/video/"),
+                                         version: photo.version, mediaExpiresAt: photo.mediaExpiresAt, isVideo: true)
+        let repository = MediaURLSpy(now: { now }, expiry: photo.mediaExpiresAt!)
+        let joined = JoinedRoomsSessionStore()
+        let service = ChatMediaSignedDownloadService(repository: repository, now: { now },
+                                                     canPlayVideo: { joined.contains($0) })
+        do { _ = try await service.ticket(for: video); XCTFail("미참여 영상 발급") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(repository.calls, 0)
+        _ = try await service.ticket(for: photo)
+        joined.add("room")
+        repository.delayed = true
+        let pending = Task { try await service.ticket(for: video) }
+        for _ in 0..<100 where repository.continuation == nil { await Task.yield() }
+        XCTAssertNotNil(repository.continuation)
+        joined.remove("room")
+        service.stopRoomVideos(roomID: "room")
+        joined.add("room")
+        repository.delayed = false
+        repository.finish()
+        do { _ = try await pending.value; XCTFail("이전 참여 중의 응답 반환") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        _ = try await service.ticket(for: photo)
+        XCTAssertEqual(repository.calls, 2)
+        _ = try await service.ticket(for: video)
+        XCTAssertEqual(repository.calls, 3)
+    }
+
+    func testMissingThumbnailBundleNeverRenews() async throws {
+        let now = Date()
+        for status in [404, 410] {
+            let expiry = now.addingTimeInterval(600)
+            let repository = MediaURLSpy(now: { now }, expiry: expiry)
+            repository.bundle = [.init(attachmentID: "attachment", generation: "123", range: 0..<4,
+                                      sha256: String(repeating: "0", count: 64))]
+            let service = ChatMediaSignedDownloadService(repository: repository, stream: { request in
+                ChatStorageStream { continuation in
+                    continuation.yield(.response(HTTPURLResponse(url: request.url!, statusCode: status,
+                        httpVersion: "HTTP/1.1", headerFields: nil)!))
+                    continuation.finish()
+                }
+            }, now: { now })
+            let path = resource(expiry: expiry).path.replacingOccurrences(of: "display", with: "thumbnail")
+            service.register(.init(path: path, version: "123", mediaExpiresAt: expiry))
+            do { _ = try await service.data(path: path, maxBytes: 4); XCTFail("없는 묶음 반환") }
+            catch { XCTAssertEqual(error as? ChatVideoPlaybackError, .unavailable) }
+            XCTAssertEqual(repository.calls, 1)
+        }
+    }
+
+    func testThumbnailBundleUsesSignedLifetimeAndRetriesOnlyOnceOnExpiry() async throws {
+        let now = Date()
+        for skew in [-2.0, 2.0] {
+            for seconds in [60.0, 61.0] {
+                let expiry = now.addingTimeInterval(600)
+                let repository = MediaURLSpy(now: { now }, expiry: expiry)
+                repository.ttl = seconds
+                let data = Data([1, 2, 3, 4])
+                repository.bundle = [.init(attachmentID: "attachment", generation: "123", range: 0..<4,
+                                          sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())]
+                var reads = 0
+                let service = ChatMediaSignedDownloadService(repository: repository, stream: { request in
+                    reads += 1
+                    return ChatStorageStream { continuation in
+                        if reads == 1 {
+                            continuation.yield(.response(HTTPURLResponse(url: request.url!, statusCode: 403,
+                                httpVersion: "HTTP/1.1", headerFields: nil)!))
+                            continuation.yield(.bytes(Data("<Error><Code>AccessDenied</Code><Message>Request has expired.</Message></Error>".utf8)))
+                        } else {
+                            continuation.yield(.response(HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1",
+                                headerFields: ["Content-Range": "bytes 0-3/4", "Content-Type": "application/octet-stream",
+                                               "x-goog-generation": "123"])!))
+                            continuation.yield(.bytes(data))
+                        }
+                        continuation.finish()
+                    }
+                }, now: { now.addingTimeInterval(skew) })
+                let path = resource(expiry: expiry).path.replacingOccurrences(of: "display", with: "thumbnail")
+                service.register(.init(path: path, version: "123", mediaExpiresAt: expiry))
+                do {
+                    let downloaded = try await service.data(path: path, maxBytes: 4)
+                    XCTAssertEqual(downloaded, data)
+                    XCTAssertEqual(seconds, 60)
+                } catch {
+                    XCTAssertEqual(error as? ChatVideoPlaybackError, .invalidResponse)
+                    XCTAssertEqual(seconds, 61)
+                }
+                XCTAssertEqual(reads, seconds == 60 ? 2 : 0)
+                XCTAssertEqual(repository.calls, seconds == 60 ? 2 : 1)
+            }
+        }
+    }
+
+    func testCachedTicketIsReusedAndGenerationMismatchIsRejected() async throws {
+        var now = Date()
         let resource = resource(expiry: now.addingTimeInterval(600))
         let repository = MediaURLSpy(now: { now }, expiry: resource.mediaExpiresAt!)
         let service = ChatMediaSignedDownloadService(repository: repository, now: { now })
         _ = try await service.ticket(for: resource)
+        now.addTimeInterval(55)
         _ = try await service.ticket(for: resource)
         XCTAssertEqual(repository.calls, 1)
+        now.addTimeInterval(1)
+        _ = try await service.ticket(for: resource)
+        XCTAssertEqual(repository.calls, 2)
         let wrong = ChatOriginalResource(path: resource.path, version: "456", mediaExpiresAt: resource.mediaExpiresAt)
         do { _ = try await service.ticket(for: wrong); XCTFail("다른 generation 허용") }
         catch { XCTAssertEqual(error as? ChatVideoPlaybackError, .invalidResponse) }
@@ -333,18 +485,20 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
         }
     }
 
-    func testExpiredTokenDoesNotRenewBeforeLocalURLDeadline() async throws {
+    func testStorageExpiryRenewsOnceBeforeLocalURLDeadline() async throws {
         let now = Date()
         let resource = resource(expiry: now.addingTimeInterval(600))
         let repository = MediaURLSpy(now: { now }, expiry: resource.mediaExpiresAt!)
         let http = MediaHTTPSpy()
-        http.body = { _ in Data("<Error><Code>ExpiredToken</Code></Error>".utf8) }
-        http.onDownload = { _ in 400 }
+        http.body = { $0 == 1 ? Data("<Error><Code>ExpiredToken</Code></Error>".utf8) : Data([1, 2, 3]) }
+        http.onDownload = { $0 == 1 ? 400 : 200 }
         let service = ChatMediaSignedDownloadService(repository: repository, http: http, now: { now })
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        do { try await service.file(resource: resource, maxBytes: 100, to: destination); XCTFail("기한 전 재발급 허용") }
-        catch { XCTAssertEqual(error as? ChatVideoPlaybackError, .temporarilyUnavailable) }
-        XCTAssertEqual(repository.calls, 1); XCTAssertEqual(http.calls, 1)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        try await service.file(resource: resource, maxBytes: 100, to: destination)
+        XCTAssertEqual(repository.calls, 2)
+        XCTAssertEqual(http.calls, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
         XCTAssertTrue(http.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
@@ -405,7 +559,7 @@ final class MediaURLSpy: ChatMediaURLRepository {
         calls += 1
         if delayed { await withCheckedContinuation { continuation = $0 } }
         return ChatMediaURLTicket(url: URL(string: "https://signed.invalid/media")!,
-            urlExpiresAt: now().addingTimeInterval(ttl), mediaExpiresAt: expiry, generation: "123")
+            urlExpiresAt: now().addingTimeInterval(ttl), mediaExpiresAt: expiry, generation: "123", signedDuration: ttl)
     }
     func finish() { let pending = continuation; continuation = nil; pending?.resume() }
 }

@@ -54,6 +54,16 @@ final class ChatVideoPlayerViewController: UIViewController, ChatRoomMediaAccess
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         guard isBeingDismissed || navigationController?.isBeingDismissed == true else { return }
+        closeMedia()
+    }
+
+    func stopForRoomExit() {
+        closeMedia()
+        dismiss(animated: false)
+    }
+
+    private func closeMedia() {
+        guard !closed else { return }
         closed = true
         saveTask?.cancel()
         playback.close()

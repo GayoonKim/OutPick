@@ -124,7 +124,7 @@ final class ChatSignedURLQAHTTPClientTests: XCTestCase {
         let resource = ChatOriginalResource(path: "rooms/MFBgh49togDCjlnPt4CM/messages/test/attachments/fixture/display",
             version: "123", mediaExpiresAt: expiry)
         let ticket = ChatMediaURLTicket(url: url, urlExpiresAt: Date().addingTimeInterval(3600),
-            mediaExpiresAt: expiry, generation: "123")
+            mediaExpiresAt: expiry, generation: "123", signedDuration: 3600)
         qa.observe(resource: resource, ticket: ticket)
         await fulfillment(of: [started], timeout: 2)
         qa.invalidate()

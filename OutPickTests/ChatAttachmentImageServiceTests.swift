@@ -379,7 +379,7 @@ private final class AttachmentMediaURLSpy: ChatMediaURLRepository {
     func issue(_ request: ChatMediaURLRequest) async throws -> ChatMediaURLTicket {
         calls += 1
         return ChatMediaURLTicket(url: URL(string: "https://synthetic.invalid/media")!,
-            urlExpiresAt: Date().addingTimeInterval(60), mediaExpiresAt: expiry, generation: "1")
+            urlExpiresAt: Date().addingTimeInterval(60), mediaExpiresAt: expiry, generation: "1", signedDuration: 60)
     }
 }
 

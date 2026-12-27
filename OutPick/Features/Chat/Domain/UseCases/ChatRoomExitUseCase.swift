@@ -132,25 +132,16 @@ final class DefaultChatRoomLocalExitCleaner: ChatRoomLocalExitCleaning {
         self.cacheSession = cacheSession
     }
 
+    @MainActor
     func cleanLocalRoomDataAfterExit(roomID: String) async throws {
+        guard cacheSession?.isActive != false else { return }
+        let accountID = currentUserProvider.canonicalUserID
         cacheSession?.invalidate(roomID: roomID)
-        var localCleanupError: Error?
-        do {
-            try localDataStore.cleanRoomDataAfterExit(
-                roomID: roomID,
-                currentUserID: currentUserProvider.canonicalUserID
-            )
-        } catch {
-            localCleanupError = error
-        }
-
-        await MainActor.run {
-            joinedRoomsStore.remove(roomID)
-            joinedRoomsRuntime.removeJoinedRoom(roomID)
-        }
-
-        if let localCleanupError {
-            throw localCleanupError
-        }
+        let cleanup = joinedRoomsStore.confirmNonmember(roomID)
+        joinedRoomsRuntime.removeJoinedRoom(roomID)
+        await cleanup?.value
+        guard cacheSession?.isActive != false, currentUserProvider.canonicalUserID == accountID,
+              !joinedRoomsStore.contains(roomID) else { return }
+        try localDataStore.cleanRoomDataAfterExit(roomID: roomID, currentUserID: accountID)
     }
 }

@@ -602,14 +602,14 @@ extension ChatCoordinator: ChatRoomRouting {
 
     func showVideoPlayer(from source: ChatViewController, messageID: String, path: String, resource: ChatVideoPlaybackResource?) {
         Task { @MainActor [weak self, weak source] in
-            guard let self, let source else { return }
+            guard let self, let source, source.canPlayRoomVideo else { return }
             let videoResolver = container.makeChatVideoPlaybackResolver()
             do {
                 let playbackAsset: ChatVideoPlaybackAsset?
                 if let resource, resource.mediaExpiresAt <= Date() { playbackAsset = nil }
                 else if let resource { playbackAsset = try await videoResolver.playbackAsset(for: resource, forceRefresh: false) }
                 else { playbackAsset = try await videoResolver.playbackAsset(forPath: path) }
-                guard source.canOpenMedia, source.viewIfLoaded?.window != nil, source.presentedViewController == nil,
+                guard source.canPlayRoomVideo, source.canOpenMedia, source.viewIfLoaded?.window != nil, source.presentedViewController == nil,
                       videoResolver.isSessionValid else {
                     await playbackAsset?.fileLease?.release()
                     return
@@ -623,7 +623,7 @@ extension ChatCoordinator: ChatRoomRouting {
                 self.trackPresentedMedia(playerViewController, messageID: messageID)
                 source.present(playerViewController, animated: true)
             } catch {
-                guard !(error is CancellationError), source.viewIfLoaded?.window != nil else { return }
+                guard !(error is CancellationError), source.canPlayRoomVideo, source.viewIfLoaded?.window != nil else { return }
                 if error as? ChatVideoPlaybackError == .expired,
                    source.presentedViewController == nil, videoResolver.isSessionValid {
                     let player = ChatVideoPlayerViewController(playbackAsset: nil,

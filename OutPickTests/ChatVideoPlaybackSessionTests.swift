@@ -86,6 +86,20 @@ final class ChatVideoPlaybackSessionTests: XCTestCase {
         XCTAssertFalse(session.canSave)
     }
 
+    func testRoomExitClosesOnlyMatchingPlaybackAndDisablesSaving() async throws {
+        let item = resource(expiry: Date().addingTimeInterval(600))
+        let asset = ChatVideoPlaybackAsset(url: URL(string: "outpick-chat-video://media/fixture")!,
+                                           storagePath: item.path, resource: item)
+        let resolver = SessionPlaybackResolver(asset: asset, now: Date.init)
+        let session = ChatVideoPlaybackSession(asset: asset, resolver: resolver)
+        resolver.roomExit.send("another-room")
+        XCTAssertNotEqual(session.state, .closed)
+        resolver.roomExit.send(item.roomID)
+        XCTAssertEqual(session.state, .closed)
+        XCTAssertNil(session.player.currentItem)
+        XCTAssertFalse(session.canSave)
+    }
+
     func testExpiredEntryWithoutAssetDoesNotResolveOrCreatePlayerItem() {
         let unused = ChatVideoPlaybackAsset(url: URL(fileURLWithPath: "/unused"), storagePath: "unused")
         let resolver = SessionPlaybackResolver(asset: unused, now: Date.init)
@@ -332,6 +346,8 @@ final class ChatVideoPlaybackSessionTests: XCTestCase {
 
 @MainActor
 private final class SessionPlaybackResolver: ChatVideoPlaybackResolving {
+    let roomExit = PassthroughSubject<String, Never>()
+    var roomExits: AnyPublisher<String, Never> { roomExit.eraseToAnyPublisher() }
     private let invalidation = PassthroughSubject<String?, Never>()
     var invalidations: AnyPublisher<String?, Never> { invalidation.eraseToAnyPublisher() }
     func invalidateSession() { invalidation.send(nil) }

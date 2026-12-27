@@ -13,6 +13,7 @@ struct ChatImagePreviewItem {
     let displayIndex: Int
     let attachment: Attachment
     let durationText: String?
+    let canPlayVideo: Bool
     let mediaExpiresAt: Date?
 
     init(
@@ -20,12 +21,14 @@ struct ChatImagePreviewItem {
         displayIndex: Int,
         attachment: Attachment,
         durationText: String?,
-        mediaExpiresAt: Date? = nil
+        mediaExpiresAt: Date? = nil,
+        canPlayVideo: Bool = true
     ) {
         self.id = id
         self.displayIndex = displayIndex
         self.attachment = attachment
         self.durationText = durationText
+        self.canPlayVideo = canPlayVideo
         self.mediaExpiresAt = mediaExpiresAt
     }
 

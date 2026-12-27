@@ -361,6 +361,7 @@ final class ChatRoomViewModel {
             if let version = attachment.generationThumb, !attachment.thumbResourcePath.isEmpty {
                 await cleaner.confirmVisible(.init(path: attachment.thumbResourcePath, version: version, mediaExpiresAt: expiry))
             }
+            if attachment.type == .video && !isCurrentUserParticipant { continue }
             if let version = attachment.generationOriginal, !attachment.originalResourcePath.isEmpty {
                 await cleaner.confirmVisible(.init(path: attachment.originalResourcePath, version: version,
                     maximumBytes: attachment.bytesOriginal, mediaExpiresAt: expiry, isVideo: attachment.type == .video))
@@ -423,10 +424,20 @@ final class ChatRoomViewModel {
     }
 
     func handleCurrentUserMembershipRemoved() {
+        guard lifecycleUseCase.isSessionActive else { return }
         search.stop()
         messageUseCase.invalidateMessageCache(roomID: roomID)
         invalidateMessagePages()
-        joinedRoomsStore?.remove(roomID)
+        joinedRoomsStore?.confirmNonmember(roomID)
+    }
+
+    func confirmRoomAccess(_ status: ChatRoomAccessStatus) {
+        guard lifecycleUseCase.isSessionActive else { return }
+        if status == .member {
+            lifecycleUseCase.restoreConfirmedMembership(roomID: roomID)
+        } else {
+            joinedRoomsStore?.confirmNonmember(roomID)
+        }
     }
 
     func handleRoomWillAppear() {

@@ -106,8 +106,7 @@ final class ChatThumbnailDownloads {
             } catch {
                 // 완성된 사진은 이미 개별 캐시로 넘겼으므로 남은 항목만 다시 발급한다.
                 if attempt == 0, error is ChatStorageURLExpired { continue }
-                if attempt == 0, let reason = error as? ChatVideoPlaybackError,
-                   reason == .temporarilyUnavailable || reason == .unavailable { continue }
+                if attempt == 0, error as? ChatVideoPlaybackError == .temporarilyUnavailable { continue }
                 for id in ids { finish(id, .failure(error)) }
                 return
             }
@@ -117,8 +116,7 @@ final class ChatThumbnailDownloads {
 
     private func read(_ ticket: ChatMediaURLTicket, size: Int, entries: [ChatThumbnailEntry],
                       ids: [UUID], service: ChatMediaSignedDownloadService) async throws {
-        guard ticket.urlExpiresAt.timeIntervalSince(service.now()) <= 60,
-              ticket.urlExpiresAt <= ticket.mediaExpiresAt else { throw ChatVideoPlaybackError.invalidResponse }
+        try ticket.validateLifetime(isVideo: false)
         var ranges: [[ChatThumbnailEntry]] = []
         for entry in entries {
             guard ids.contains(where: { pending[$0]?.request.attachmentID == entry.attachmentID }) else { continue }
@@ -138,7 +136,7 @@ final class ChatThumbnailDownloads {
             var checked = false
             var index = 0
             var data = Data()
-            try await request.read(stream: service.stream, now: service.now) { event in
+            try await request.read(stream: service.stream) { event in
                 try Task.checkCancellation()
                 switch event {
                 case .response(let response):

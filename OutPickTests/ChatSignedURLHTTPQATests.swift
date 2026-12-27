@@ -129,7 +129,7 @@ final class ChatSignedURLHTTPQATests: XCTestCase {
         return (ChatOriginalResource(path: "rooms/MFBgh49togDCjlnPt4CM/messages/test/attachments/fixture/display",
             version: "123", mediaExpiresAt: expiry),
             ChatMediaURLTicket(url: URL(string: "https://signed.invalid/secret")!,
-                urlExpiresAt: deadline, mediaExpiresAt: expiry, generation: "123"))
+                urlExpiresAt: deadline, mediaExpiresAt: expiry, generation: "123", signedDuration: 60))
     }
 
     func testQARequiresDevelopmentProjectFlagAndNonemptyMessage() {

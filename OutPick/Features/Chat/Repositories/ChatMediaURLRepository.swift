@@ -26,12 +26,14 @@ struct ChatMediaURLTicket: Sendable, Equatable {
     let urlExpiresAt: Date
     let mediaExpiresAt: Date
     let generation: String
+    let signedDuration: TimeInterval
 
-    init(url: URL, urlExpiresAt: Date, mediaExpiresAt: Date, generation: String) {
+    init(url: URL, urlExpiresAt: Date, mediaExpiresAt: Date, generation: String, signedDuration: TimeInterval) {
         self.url = url
         self.urlExpiresAt = urlExpiresAt
         self.mediaExpiresAt = mediaExpiresAt
         self.generation = generation
+        self.signedDuration = signedDuration
     }
 
     init(_ decoder: CloudFunctionResponseDecoder) throws {
@@ -41,7 +43,27 @@ struct ChatMediaURLTicket: Sendable, Equatable {
               expires <= mediaExpires, generation.allSatisfy(\.isNumber) else {
             throw ChatVideoPlaybackError.invalidResponse
         }
-        self.init(url: url, urlExpiresAt: expires, mediaExpiresAt: mediaExpires, generation: generation)
+        // 서명 기간은 기기 시각과 독립적으로 검사하고 서버가 반환한 만료 시각과 대조한다.
+        let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let dates = fields.filter { $0.name == "X-Goog-Date" }
+        let durations = fields.filter { $0.name == "X-Goog-Expires" }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withYear, .withMonth, .withDay, .withTime, .withTimeZone]
+        guard dates.count == 1, let dateText = dates.first?.value,
+              let start = formatter.date(from: dateText), formatter.string(from: start) == dateText,
+              durations.count == 1, let durationText = durations.first?.value,
+              let seconds = Int(durationText), (1...300).contains(seconds), String(seconds) == durationText,
+              start.addingTimeInterval(TimeInterval(seconds)) == expires else {
+            throw ChatVideoPlaybackError.invalidResponse
+        }
+        self.init(url: url, urlExpiresAt: expires, mediaExpiresAt: mediaExpires, generation: generation,
+                  signedDuration: TimeInterval(seconds))
+    }
+
+    func validateLifetime(isVideo: Bool) throws {
+        guard signedDuration > 0, signedDuration <= (isVideo ? 300 : 60), urlExpiresAt <= mediaExpiresAt else {
+            throw ChatVideoPlaybackError.invalidResponse
+        }
     }
 }
 
@@ -239,7 +261,9 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
     private let http: any ChatMediaHTTPDownloading
     let stream: (URLRequest) -> ChatStorageStream
     private lazy var thumbnails = ChatThumbnailDownloads(service: self)
-    private var videoReads: [UUID: Task<ChatVideoChunk, Error>] = [:]
+    private var videoReads: [UUID: (roomID: String, task: Task<ChatVideoChunk, Error>)] = [:]
+    private var videoRequests = Set<ChatMediaURLRequest>()
+    private let canPlayVideo: (String) -> Bool
     let now: () -> Date
     private var tickets: [ChatMediaURLRequest: ChatMediaURLTicket] = [:]
     private var flights: [ChatMediaURLRequest: (UUID, Task<ChatMediaURLTicket, Error>)] = [:]
@@ -254,9 +278,11 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
     init(repository: any ChatMediaURLRepository = CloudFunctionsChatMediaURLRepository(),
          http: any ChatMediaHTTPDownloading = ChatMediaHTTPDownloader(),
          stream: @escaping (URLRequest) -> ChatStorageStream = ChatStorageRange.stream,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init,
+         canPlayVideo: @escaping (String) -> Bool = { _ in true }) {
         self.repository = repository; self.http = http; self.now = now
         self.stream = stream
+        self.canPlayVideo = canPlayVideo
     }
 
     func register(_ resource: ChatOriginalResource, cachePath: String? = nil) {
@@ -292,9 +318,21 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         downloads.values.forEach { $0.cancel() }
         downloads.removeAll()
         thumbnails.cancelAll()
-        videoReads.values.forEach { $0.cancel() }
+        videoReads.values.forEach { $0.task.cancel() }
         videoReads.removeAll()
+        videoRequests.removeAll()
     }
+
+    func stopRoomVideos(roomID: String) {
+        for read in videoReads.values where read.roomID == roomID { read.task.cancel() }
+        for request in videoRequests where request.roomID == roomID {
+            tickets[request] = nil
+            flights.removeValue(forKey: request)?.1.cancel()
+        }
+        videoRequests = videoRequests.filter { $0.roomID != roomID }
+        scheduleExpiry()
+    }
+
     func remove(path: String) {
 #if DEBUG
         httpQA?.remove(path: path)
@@ -308,6 +346,10 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
     func validate(_ resource: ChatOriginalResource) throws {
         try Task.checkCancellation()
         guard valid else { throw CancellationError() }
+        if resource.isVideo {
+            let request = try ChatMediaURLRequest(path: resource.path)
+            guard request.variant == "original", canPlayVideo(request.roomID) else { throw CancellationError() }
+        }
         guard !removedPaths.contains(resource.path) else { throw ChatVideoPlaybackError.unavailable }
         if let version = confirmedVersions[resource.path], version != resource.version {
             throw ChatVideoPlaybackError.unavailable
@@ -321,6 +363,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
     func ticket(for resource: ChatOriginalResource, forceRefresh: Bool = false) async throws -> ChatMediaURLTicket {
         try validate(resource)
         let request = try ChatMediaURLRequest(path: resource.path)
+        if resource.isVideo { videoRequests.insert(request) }
         prune()
         let ticket: ChatMediaURLTicket
         var currentFlight = true
@@ -358,9 +401,8 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
 #endif
             throw error
         }
-        guard ticket.urlExpiresAt > now(), ticket.urlExpiresAt <= ticket.mediaExpiresAt,
-              ticket.urlExpiresAt.timeIntervalSince(now()) <= (resource.isVideo ? 300 : 60),
-              ticket.generation == resource.version,
+        try ticket.validateLifetime(isVideo: resource.isVideo)
+        guard ticket.generation == resource.version,
               abs(ticket.mediaExpiresAt.timeIntervalSince(resource.mediaExpiresAt!)) < 0.001 else {
             throw ChatVideoPlaybackError.invalidResponse
         }
@@ -404,9 +446,8 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
 
     func downloadThumbnail(_ resource: ChatOriginalResource, ticket: ChatMediaURLTicket) async throws -> Data {
         try validate(resource)
+        try ticket.validateLifetime(isVideo: false)
         guard ticket.generation == resource.version,
-              ticket.urlExpiresAt.timeIntervalSince(now()) <= 60,
-              ticket.urlExpiresAt <= ticket.mediaExpiresAt,
               abs(ticket.mediaExpiresAt.timeIntervalSince(resource.mediaExpiresAt!)) < 0.001 else {
             throw ChatVideoPlaybackError.invalidResponse
         }
@@ -458,8 +499,8 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
 #endif
                 throw error
             }
-            if attempt == 0, ticket.urlExpiresAt <= now(),
-               ChatMediaHTTPErrorKind.classify(status: status, file: temporary).isExpiry(status: status) {
+            if ChatMediaHTTPErrorKind.classify(status: status, file: temporary).isExpiry(status: status) {
+                guard attempt == 0 else { throw ChatVideoPlaybackError.temporarilyUnavailable }
 #if DEBUG
                 if let boundaryQA, boundaryQA.matches(resource) { boundaryQA.event("renewing") }
 #endif
@@ -483,6 +524,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
             throw ChatVideoPlaybackError.invalidResponse
         }
         let count = min(limit, resource.maximumBytes - offset, 1024 * 1024)
+        let roomID = try ChatMediaURLRequest(path: resource.path).roomID
         let id = UUID()
         let task = Task {
             for attempt in 0...1 {
@@ -493,7 +535,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
                 var type = ""
                 var data = Data()
                 do {
-                    try await range.read(stream: stream, now: now) { event in
+                    try await range.read(stream: stream) { event in
                         try self.validate(resource)
                         switch event {
                         case .response(let response):
@@ -519,7 +561,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
             }
             throw ChatVideoPlaybackError.temporarilyUnavailable
         }
-        videoReads[id] = task
+        videoReads[id] = (roomID, task)
         defer { videoReads[id] = nil }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -538,7 +580,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         expiryTimer?.invalidate()
         flights.values.forEach { $0.1.cancel() }
         downloads.values.forEach { $0.cancel() }
-        videoReads.values.forEach { $0.cancel() }
+        videoReads.values.forEach { $0.task.cancel() }
     }
 }
 

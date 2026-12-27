@@ -66,6 +66,8 @@ struct ChatMediaReconnectState {
         return phase == .checking || phase == .unavailable || phase == .ended
     }
 
+    mutating func discardPendingSelection() { pending = nil }
+
     mutating func failed(_ id: UUID) {
         guard generation == id, phase == .checking || phase == .ready else { return }
         phase = .unavailable

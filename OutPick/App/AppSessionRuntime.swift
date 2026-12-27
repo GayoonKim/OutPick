@@ -50,6 +50,14 @@ final class AppSessionRuntime {
             return
         }
 
+        guard generation == sessionGeneration else { return }
+        await realtimeSocketService.setRoomRemovalHandler { [weak self, weak joinedRoomsStore] uid, event in
+            guard let self, self.sessionGeneration == generation, self.currentUserProvider.canonicalUserID == uid,
+                  event.reason == "room_banned" else { return }
+            joinedRoomsStore?.confirmNonmember(event.roomID)
+            self.removeJoinedRoom(event.roomID)
+        }
+        guard generation == sessionGeneration else { return }
         await connectSocketWithRetry(identity: identity, generation: generation)
         guard generation == sessionGeneration else { return }
 

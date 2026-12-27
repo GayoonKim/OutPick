@@ -172,7 +172,8 @@ final class ChatMediaBoundaryQATests: XCTestCase {
         let qa = try ChatMediaBoundaryQA(mode: .expiredOriginal, messageID: message, runID: UUID(), root: root,
                                         sleep: { _ in didSleep = true }, record: { _ in })
         let ticket = ChatMediaURLTicket(url: URL(string: "https://signed.invalid/media")!,
-            urlExpiresAt: Date().addingTimeInterval(3600), mediaExpiresAt: resource().mediaExpiresAt!, generation: "123")
+            urlExpiresAt: Date().addingTimeInterval(3600), mediaExpiresAt: resource().mediaExpiresAt!, generation: "123",
+            signedDuration: 3600)
         do { try await qa.beforeDownload(resource(), ticket: ticket, attempt: 0); XCTFail("일반 1시간 URL을 기다리면 안 됨") }
         catch { XCTAssertTrue(error is ChatMediaBoundaryQA.Failure) }
         XCTAssertFalse(didSleep)
@@ -195,11 +196,13 @@ private final class BoundaryRepository: ChatMediaURLRepository {
     var calls = 0
     init(expiry: Date, now: @escaping () -> Date = Date.init) { self.expiry = expiry; self.now = now }
     static func ticket(expiry: Date) -> ChatMediaURLTicket {
-        .init(url: URL(string: "https://signed.invalid/media")!, urlExpiresAt: Date().addingTimeInterval(60), mediaExpiresAt: expiry, generation: "123")
+        .init(url: URL(string: "https://signed.invalid/media")!, urlExpiresAt: Date().addingTimeInterval(60),
+              mediaExpiresAt: expiry, generation: "123", signedDuration: 60)
     }
     func issue(_ request: ChatMediaURLRequest) async throws -> ChatMediaURLTicket {
         calls += 1
-        return .init(url: URL(string: "https://signed.invalid/media")!, urlExpiresAt: now().addingTimeInterval(60), mediaExpiresAt: expiry, generation: "123")
+        return .init(url: URL(string: "https://signed.invalid/media")!, urlExpiresAt: now().addingTimeInterval(60),
+                     mediaExpiresAt: expiry, generation: "123", signedDuration: 60)
     }
 }
 private final class BoundaryHTTP: ChatMediaHTTPDownloading, @unchecked Sendable {

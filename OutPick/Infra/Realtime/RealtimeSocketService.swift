@@ -698,6 +698,7 @@ actor RealtimeSocketService {
     }
     private var deletionObservers = [UUID: DeletionObserver]()
     private var removedMembershipEvents = [String: RealtimeRoomMembershipRemovalEvent]()
+    private var roomRemovalHandler: (@MainActor @Sendable (String, RealtimeRoomMembershipRemovalEvent) -> Void)?
     private var authoritativeRoomClosureState = RealtimeAuthoritativeRoomClosureState()
 
     #if DEBUG
@@ -775,6 +776,8 @@ actor RealtimeSocketService {
     }
 
     func disconnect() {
+        clearRoomRemovalEvents()
+        roomRemovalHandler = nil
         sessionConnectedTask?.cancel()
         allowReconnect = false
         reconnectState.cancelReconnect()
@@ -805,6 +808,8 @@ actor RealtimeSocketService {
     }
 
     func resetMembership() {
+        clearRoomRemovalEvents()
+        roomRemovalHandler = nil
         joinedRooms.removeAll()
         pendingRooms.removeAll()
         pendingCreatedRooms.removeAll()
@@ -1015,6 +1020,16 @@ actor RealtimeSocketService {
                 }
             }
         }
+    }
+
+    func setRoomRemovalHandler(_ handler: @escaping @MainActor @Sendable (String, RealtimeRoomMembershipRemovalEvent) -> Void) {
+        roomRemovalHandler = handler
+    }
+
+    private func clearRoomRemovalEvents() {
+        removedMembershipEvents.removeAll()
+        roomMembershipRemovedObservers.values.forEach { $0.continuation.finish() }
+        roomMembershipRemovedObservers.removeAll()
     }
 
     func observeRoomMembershipRemoved(
@@ -1563,6 +1578,7 @@ actor RealtimeSocketService {
             error: Self.makeSocketError(code: -1009, message: "소켓 client가 교체됐습니다.")
         )
         if didChangeUser {
+            clearRoomRemovalEvents()
             tearDownRoomStreams()
             admissionState.reset()
             routingState.reset()
@@ -1680,8 +1696,7 @@ actor RealtimeSocketService {
                 },
                 roomMembershipRemoved: { [weak self] data in
                     Task {
-                        guard await self?.isCurrentSocketGeneration(generation) == true else { return }
-                        await self?.handleRoomMembershipRemovedData(data)
+                        await self?.handleRoomMembershipRemovedData(data, generation: generation)
                     }
                 },
                 messageDeleted: { [weak messageIngressQueue] data in
@@ -1831,8 +1846,9 @@ actor RealtimeSocketService {
         ))
     }
 
-    private func handleRoomMembershipRemovedData(_ data: [Any]) async {
-        guard let dict = data.first as? [String: Any],
+    private func handleRoomMembershipRemovedData(_ data: [Any], generation: UInt64) async {
+        guard generation == socketGeneration, let uid = identity?.uid,
+              let dict = data.first as? [String: Any],
               let roomID = dict["roomID"] as? String,
               let reason = dict["reason"] as? String else { return }
         let event = RealtimeRoomMembershipRemovalEvent(
@@ -1842,9 +1858,11 @@ actor RealtimeSocketService {
         )
         removedMembershipEvents[roomID] = event
         await removeRealtimeRoomState(roomID)
+        guard generation == socketGeneration, identity?.uid == uid, removedMembershipEvents[roomID] == event else { return }
         for observer in roomMembershipRemovedObservers.values where observer.roomID == roomID {
             observer.continuation.yield(event)
         }
+        await roomRemovalHandler?(uid, event)
     }
 
     private func publishRoomClosed(_ event: RealtimeRoomClosureEvent) {

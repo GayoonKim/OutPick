@@ -179,6 +179,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     
     private var roomClosedSubscription: ChatRoomRuntimeSubscription?
     private var roomMembershipRemovedSubscription: ChatRoomRuntimeSubscription?
+    private var roomRoleSubscription: AnyCancellable?
     private(set) var isMembershipRemovedByModeration = false
     private enum RoomAccessPresentation: Equatable {
         case checking
@@ -537,6 +538,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         let isStillInNavigationStack = navigationController?.viewControllers.contains(where: { $0 === self }) ?? false
 
         if routeLifecycleState.shouldFinishAfterDisappearance(isStillInNavigationStack: isStillInNavigationStack) {
+            roomRoleSubscription?.cancel()
+            stopRoomMembershipRemovedObservation()
             mediaViewport.endSession()
             chatRoomViewModel.invalidateMessagePages()
             onRouteRemoved?(self)
@@ -1581,7 +1584,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     private func bindCurrentRoomRoleSession() {
         guard let roomRoleSession else { return }
-        roomRoleSession.$state
+        roomRoleSubscription = roomRoleSession.$state
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
@@ -1591,12 +1594,12 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                       self.chatRoomViewModel.isCurrentUserParticipant else { return }
                 self.handleRoomMembershipProjectionRemoved(roomID: state.roomID)
             }
-            .store(in: &cancellables)
     }
 
     @MainActor
     private func handleRoomMembershipProjectionRemoved(roomID: String) {
         guard roomID == room?.id else { return }
+        invalidateRoomAccessChecks()
         chatRoomViewModel.handleCurrentUserMembershipRemoved()
         chatRoomViewModel.handleRoomWillDisappear()
         isUserInCurrentRoom = false
@@ -1617,6 +1620,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     @MainActor
     private func handleRoomMembershipRemoved(_ event: RealtimeRoomMembershipRemovalEvent) {
         guard event.roomID == room?.id, event.reason == "room_banned" else { return }
+        invalidateRoomAccessChecks()
         isMembershipRemovedByModeration = true
         roomAccessPresentation = .banned
         chatRoomViewModel.handleCurrentUserMembershipRemoved()
@@ -1699,6 +1703,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
         if chatRoomViewModel.isCurrentUserParticipant {
             setupChatUI()
+            customNavigationBar.rightStack.isUserInteractionEnabled = true
             chatUIView.isHidden = false
             joinRoomBtn.isHidden = true
             self.setupAnnouncementBannerIfNeeded()
@@ -1814,6 +1819,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         Task {
             do {
                 let updated = try await self.chatRoomViewModel.joinCurrentRoom()
+                self.invalidateRoomAccessChecks()
                 self.room = updated
                 
                 await MainActor.run {
@@ -1826,6 +1832,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                     self.view.layoutIfNeeded()
                     self.roomAccessPresentation = .joinable
                     self.customNavigationBar.rightStack.isUserInteractionEnabled = true
+                    self.refreshVideoPreviews()
                 }
                 self.isJoiningRoom = false
                 print(#function, "✅ 방 참여 성공, UI 업데이트 완료")
@@ -1845,9 +1852,21 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     }
 
     @MainActor
+    private func invalidateRoomAccessChecks() {
+        roomAccessGeneration += 1
+        roomAccessTask?.cancel()
+        roomAccessTask = nil
+        guard mediaReconnectTask != nil else { return }
+        mediaReconnectTask?.cancel()
+        mediaReconnectTask = nil
+        mediaReconnect.begin(preservingConfirmed: true)
+        recoverMediaAfterReconnect()
+    }
+
+    @MainActor
     private func refreshRoomAccessIfNeeded(force: Bool = false) {
         guard chatRoomViewModel.isCurrentUserParticipant == false else { return }
-        guard force || roomAccessTask == nil else { return }
+        guard mediaReconnectTask == nil, force || roomAccessTask == nil else { return }
         roomAccessTask?.cancel()
         roomAccessGeneration += 1
         let generation = roomAccessGeneration
@@ -1862,16 +1881,21 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
             }
             do {
                 let status = try await self.chatRoomViewModel.loadMyRoomAccess()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.roomAccessGeneration == generation, !self.mediaSessionInvalidated else { return }
+                self.chatRoomViewModel.confirmRoomAccess(status)
                 switch status {
                 case .banned:
                     self.isMembershipRemovedByModeration = true
                     self.roomAccessPresentation = .banned
                 case .closed:
                     self.roomAccessPresentation = .closed
-                case .joinable, .member:
+                case .joinable:
                     self.isMembershipRemovedByModeration = false
                     self.roomAccessPresentation = .joinable
+                case .member:
+                    self.isMembershipRemovedByModeration = false
+                    self.roomAccessPresentation = .joinable
+                    self.refreshVideoPreviews()
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -3616,7 +3640,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                     })
                 } else if latestMessage.hasDisplayableAttachments {
                     let canUseCache = !self.mediaReconnect.requiresCheck(latestMessage)
-                    cell.configureWithImage(with: latestMessage, cachedImage: { [weak self] resource in
+                    cell.configureWithImage(with: latestMessage, canPlayVideo: self.canPlayRoomVideo, cachedImage: { [weak self] resource in
                         guard canUseCache else { return nil }
                         return self?.attachmentImageLoader.cachedMemoryImageImmediately(for: resource)
                     }, avatarLoader: { [weak self] path in
@@ -3994,6 +4018,14 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
             return
         }
         let attachment = attachments[attachmentIndex]
+        if attachment.type == .video && !canPlayRoomVideo {
+            AlertManager.showAlertNoHandler(
+                title: "영상 재생",
+                message: isMembershipRemovedByModeration ? "재입장이 제한된 채팅방입니다" : "채팅방에 참여하면 영상을 볼 수 있어요.",
+                viewController: self
+            )
+            return
+        }
         if mediaReconnect.requiresCheck(currentMessage) {
             guard mediaReconnect.phase != .offline else { return }
             verifyNewMediaIfNeeded()
@@ -4048,6 +4080,28 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     }
 
     var canOpenMedia: Bool { mediaReconnect.phase == .ready || mediaReconnect.phase == .offline }
+    var canPlayRoomVideo: Bool {
+        room != nil && !mediaSessionInvalidated && !isParticipantPreviewMode && !isMembershipRemovedByModeration
+    }
+
+    func stopRoomVideos() {
+        if let selection = mediaReconnect.pending,
+           let message = messageForCommand(messageID: selection.messageID),
+           message.attachments.contains(where: { $0.attachmentID == selection.attachmentID && $0.type == .video }) {
+            mediaReconnect.discardPendingSelection()
+        }
+        (presentedViewController as? ChatVideoPlayerViewController)?.stopForRoomExit()
+        (presentedViewController as? MediaGalleryViewController)?.stopRoomVideos()
+        refreshVideoPreviews()
+    }
+
+    private func refreshVideoPreviews() {
+        guard isViewLoaded, dataSource != nil else { return }
+        let ids = Set(messageWindowStore.visibleMessages.filter { message in
+            message.attachments.contains { $0.type == .video }
+        }.map(\.ID))
+        if !ids.isEmpty { reconfigureMessageItems(messageIDs: ids) }
+    }
     var canSendInRoom: Bool {
         !mediaSessionStopped && !mediaSessionInvalidated && !isParticipantPreviewMode &&
             (!DeviceSessionClient.isEnabled || LoginManager.shared.activeSessionVersion != nil)
@@ -4082,6 +4136,18 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 let access = try await chatRoomViewModel.loadMyRoomAccess()
                 try Task.checkCancellation()
                 guard mediaReconnect.generation == id, !mediaSessionInvalidated else { return }
+                roomAccessTask?.cancel()
+                roomAccessTask = nil
+                roomAccessGeneration += 1
+                if !chatRoomViewModel.isCurrentUserParticipant {
+                    chatRoomViewModel.confirmRoomAccess(access)
+                    if access == .member {
+                        isMembershipRemovedByModeration = false
+                        roomAccessPresentation = .joinable
+                        decideJoinUI()
+                        refreshVideoPreviews()
+                    }
+                }
                 if access == .closed {
                     roomAccessPresentation = .closed
                     mediaReconnect.end()
@@ -4120,7 +4186,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 while true {
                     try Task.checkCancellation()
                     guard mediaReconnect.generation == id, !mediaSessionInvalidated, self.room?.id == room.id else { return }
-                    let candidates = messageWindowStore.visibleMessages.filter { mediaReconnect.requiresCheck($0) }
+                    let candidates = messageWindowStore.visibleMessages.filter { self.mediaReconnect.requiresCheck($0) }
                     if candidates.isEmpty { break }
                     try await chatRoomViewModel.refreshMediaMessages(candidates) { previous, message in
                         guard self.mediaReconnect.generation == id, !Task.isCancelled else { return }

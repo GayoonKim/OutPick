@@ -108,6 +108,11 @@ final class VideoPlayerOverlayVC: UIViewController, ChatRoomMediaAccessControlli
         if isBeingDismissed || navigationController?.isBeingDismissed == true { closeMedia() }
     }
 
+    func stopForRoomExit() {
+        closeMedia()
+        dismiss(animated: false)
+    }
+
     private func closeMedia() {
         guard !closed else { return }
         closed = true

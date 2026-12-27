@@ -207,7 +207,8 @@ class ChatImagePreviewCell: UICollectionViewCell {
             diagnostics.mark("chatPreview.imageAssigned", key: representedPath, parent: spinnerSpan?.id, outcome: "configure")
         }
         placeholderImageView.isHidden = imageView.image != nil
-        videoBadgeView.isHidden = !item.isVideo
+        videoBadgeView.isHidden = !item.isVideo || (!item.canPlayVideo && item.durationText == nil)
+        videoIconView.isHidden = !item.canPlayVideo
         videoDurationLabel.text = item.isVideo ? item.durationText : nil
         videoDurationLabel.isHidden = !item.isVideo || item.durationText == nil
         gifBadgeLabel.isHidden = !item.isAnimatedGIF

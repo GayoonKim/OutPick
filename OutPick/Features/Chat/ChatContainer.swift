@@ -105,6 +105,20 @@ final class ChatContainer {
         chatVideoPlaybackResolver.invalidateSession()
         signedDownloads.invalidateSession()
     }
+
+    func stopRoomVideos(roomID: String) -> Task<Void, Never>? {
+        guard networkPhase != .ended else { return nil }
+        signedDownloads.stopRoomVideos(roomID: roomID)
+        chatVideoPlaybackResolver.stopRoomVideos(roomID: roomID)
+        for controller in chatControllers.allObjects where controller.room?.id == roomID {
+            controller.stopRoomVideos()
+        }
+        let localData = persistence.roomLocalDataStore
+        return Task { [originalFiles] in
+            let paths = (try? await localData.videoOriginalPaths(roomID: roomID)) ?? []
+            await originalFiles.removeVideoOriginals(roomID: roomID, legacyPaths: paths)
+        }
+    }
     private let originalFiles: ChatOriginalFileService
     private let signedDownloads: ChatMediaSignedDownloadService
     private let mediaCleaner: DefaultChatDeletionMediaCleaner
@@ -150,7 +164,7 @@ final class ChatContainer {
     private let attachmentImageLoader: ChatAttachmentImageLoading
     private let chatVideoThumbnailGenerator: ChatVideoThumbnailGenerating
     private let storageDownloadURLCache: ChatStorageURLResolving
-    private let chatVideoPlaybackResolver: ChatVideoPlaybackResolving
+    private let chatVideoPlaybackResolver: DefaultChatVideoPlaybackResolver
     private let photoLibrarySaver: PhotoLibrarySaving
     private let mediaProcessor: MediaProcessingServiceProtocol
     private let loadShareableJoinedRoomsUseCase: LoadShareableJoinedRoomsUseCaseProtocol
@@ -186,7 +200,7 @@ final class ChatContainer {
             persistence: persistence.outboxStore, root: selectionRoot
         ), limits: mediaLimits)
         self.firebaseRepositories = repositories
-        let signedDownloads = ChatMediaSignedDownloadService()
+        let signedDownloads = ChatMediaSignedDownloadService(canPlayVideo: { joinedRoomsStore.canPlayVideo(in: $0) })
 #if DEBUG
         signedDownloads.httpQA = ChatSignedURLHTTPQA.enabledForCurrentProcess()
         signedDownloads.boundaryQA = ChatMediaBoundaryQA.enabledForCurrentProcess()
@@ -208,7 +222,8 @@ final class ChatContainer {
         self.originalFiles = originalFiles
         let playbackResolver = DefaultChatVideoPlaybackResolver(
             repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads),
-            originalFiles: originalFiles, readClient: signedDownloads)
+            originalFiles: originalFiles, readClient: signedDownloads,
+            isParticipant: { joinedRoomsStore.canPlayVideo(in: $0) })
         self.chatVideoPlaybackResolver = playbackResolver
         self.storageDownloadURLCache = playbackResolver
         let searchDeletionFence = ChatSearchDeletionFence()
@@ -370,7 +385,8 @@ final class ChatContainer {
             joinedRoomsStore: joinedRoomsStore,
             joinedRoomsRuntime: joinedRoomsRuntime,
             announcementRepository: announcementRepository,
-            realtimeService: realtimeSocketService
+            realtimeService: realtimeSocketService,
+            cacheSession: messageCacheSession
         )
         self.chatMediaMessageSendingRepository = SocketChatMediaMessageSendingRepository(
             socketManager: realtimeSocketService

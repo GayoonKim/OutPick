@@ -93,6 +93,10 @@ final class ChatVideoPlaybackSession {
         player.allowSeek = { [weak self] time in
             self?.allowSeek(time) ?? false
         }
+        resolver.roomExits.sink { [weak self] roomID in
+            guard let self, self.asset?.resource?.roomID == roomID else { return }
+            self.stop(as: .closed)
+        }.store(in: &subscriptions)
         resolver.invalidations.sink { [weak self] path in
             guard let self, path == nil || path == self.asset?.sourcePath else { return }
             self.stop(as: .closed)

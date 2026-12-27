@@ -21,6 +21,11 @@ struct ChatOriginalResource: Hashable, Sendable {
         self.isVideo = isVideo
     }
 
+    var videoRoomHash: String? {
+        guard isVideo, let request = try? ChatMediaURLRequest(path: path), request.variant == "original" else { return nil }
+        return request.roomID.sha256()
+    }
+
     var fileExtension: String {
         let value = URL(string: path)?.pathExtension.lowercased() ?? ""
         return ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "mp4", "mov", "m4v"].contains(value) ? value : "bin"
@@ -129,6 +134,10 @@ final class ChatOriginalFileService: ChatOriginalFileLoading, @unchecked Sendabl
     }
 
     func removeOriginal(path: String) async { await store.remove(path: path, accountID: accountID) }
+
+    func removeVideoOriginals(roomID: String, legacyPaths: Set<String>) async {
+        await store.removeVideoOriginals(accountID: accountID, roomID: roomID, legacyPaths: legacyPaths)
+    }
 
     func confirmVisible(_ resource: ChatOriginalResource) async {
         await store.confirmVisible(resource, accountID: accountID, session: session)

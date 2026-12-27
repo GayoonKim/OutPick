@@ -10,6 +10,43 @@ import Testing
 
 @MainActor
 struct JoinedRoomsSessionStoreTests {
+    @Test func confirmedExitIsDistinctFromClearingTheSession() {
+        let store = JoinedRoomsSessionStore()
+        var exits: [String] = []
+        store.onConfirmedRoomExit = { roomID in
+            #expect(!store.contains(roomID))
+            exits.append(roomID)
+            return nil
+        }
+        store.replace(with: ["one", "two", "three"])
+        store.remove("one")
+        store.remove("one")
+        store.replace(with: ["three"])
+        #expect(exits == ["one"])
+        store.confirmNonmember("two")
+        store.clear()
+        #expect(exits == ["one", "two"])
+    }
+
+    @Test func rejoiningWaitsForPreviousVideoCleanup() async {
+        let store = JoinedRoomsSessionStore()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        var exits = 0
+        store.onConfirmedRoomExit = { _ in
+            exits += 1
+            return Task { for await _ in stream {} }
+        }
+        store.add("one")
+        let cleanup = store.confirmNonmember("one")
+        store.confirmNonmember("one")
+        store.add("one")
+        #expect(!store.canPlayVideo(in: "one"))
+        #expect(exits == 1)
+        continuation.finish()
+        await cleanup?.value
+        #expect(store.canPlayVideo(in: "one"))
+    }
+
     @Test func replaceAddRemoveAndClearUpdateSnapshot() {
         let store = JoinedRoomsSessionStore()
 

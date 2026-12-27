@@ -913,6 +913,9 @@ final class AppCoordinator {
             userBlockSessionSynchronizer: userBlockSessionController
         )
         self.chatContainer = created
+        joinedRoomsStore.onConfirmedRoomExit = { [weak created] roomID in
+            created?.stopRoomVideos(roomID: roomID)
+        }
         return created
     }
 

@@ -67,7 +67,7 @@ struct ChatStorageRange {
     }
 
     @MainActor
-    func read(stream: (URLRequest) -> ChatStorageStream, now: () -> Date,
+    func read(stream: (URLRequest) -> ChatStorageStream,
               receive: (ChatStorageEvent) throws -> Void) async throws {
         var response: HTTPURLResponse?
         var errorBody = Data()
@@ -91,8 +91,7 @@ struct ChatStorageRange {
         guard let response else { throw ChatVideoPlaybackError.invalidResponse }
         let status = response.statusCode
         if status == 400 || status == 403 {
-            if ticket.urlExpiresAt <= now(),
-               ChatMediaHTTPErrorKind.classify(status: status, data: errorBody).isExpiry(status: status) {
+            if ChatMediaHTTPErrorKind.classify(status: status, data: errorBody).isExpiry(status: status) {
                 throw ChatStorageURLExpired()
             }
             _ = try validate(response)

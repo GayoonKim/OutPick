@@ -653,6 +653,7 @@ class ChatMessageCell: UICollectionViewCell {
     
     func configureWithImage(
         with message: ChatMessage,
+        canPlayVideo: Bool = true,
         cachedImage: @escaping (ChatMediaCacheResource) -> UIImage? = { _ in nil },
         avatarLoader: ((String) async throws -> UIImage?)? = nil
     ) {
@@ -718,7 +719,7 @@ class ChatMessageCell: UICollectionViewCell {
             failedIconImageViewTrainlingConstraint
         ].compactMap{$0})
 
-        let previewItems = makePreviewItems(from: message)
+        let previewItems = makePreviewItems(from: message, canPlayVideo: canPlayVideo)
         imagesPreviewCollectionView.updateCollectionView(
             previewItems,
             contentHeight,
@@ -1121,7 +1122,7 @@ class ChatMessageCell: UICollectionViewCell {
         host.bringSubviewToFront(videoBadge)
     }
 
-    private func makePreviewItems(from message: ChatMessage) -> [ChatImagePreviewItem] {
+    private func makePreviewItems(from message: ChatMessage, canPlayVideo: Bool) -> [ChatImagePreviewItem] {
         message.displayableAttachments
             .enumerated()
             .map { offset, attachment in
@@ -1137,7 +1138,8 @@ class ChatMessageCell: UICollectionViewCell {
                     displayIndex: offset,
                     attachment: attachment,
                     durationText: durationText,
-                    mediaExpiresAt: message.mediaExpiresAt
+                    mediaExpiresAt: message.mediaExpiresAt,
+                    canPlayVideo: canPlayVideo
                 )
             }
     }
