@@ -24,6 +24,8 @@ final class AppSessionRuntime {
 
     private var runtimeJoinedRooms = Set<String>()
     private var sessionGeneration = 0
+    // 백그라운드 전환으로 연결 세대가 바뀌어도 로그인 세션의 강퇴 관찰은 계속 유지한다.
+    private var roomRemovalSessionID: UUID?
 
     init(
         realtimeSocketService: RealtimeSocketService = .shared,
@@ -42,6 +44,8 @@ final class AppSessionRuntime {
     ) async {
         sessionGeneration += 1
         let generation = sessionGeneration
+        await realtimeSocketService.setRoomRemovalHandler(makeRoomRemovalHandler(for: joinedRoomsStore))
+        guard generation == sessionGeneration else { return }
         let identity: SocketSessionIdentity
         do {
             identity = try await SocketSessionIdentity.current(currentUserProvider: currentUserProvider)
@@ -51,19 +55,24 @@ final class AppSessionRuntime {
         }
 
         guard generation == sessionGeneration else { return }
-        await realtimeSocketService.setRoomRemovalHandler { [weak self, weak joinedRoomsStore] uid, event in
-            guard let self, self.sessionGeneration == generation, self.currentUserProvider.canonicalUserID == uid,
-                  event.reason == "room_banned" else { return }
-            joinedRoomsStore?.confirmNonmember(event.roomID)
-            self.removeJoinedRoom(event.roomID)
-        }
-        guard generation == sessionGeneration else { return }
         await connectSocketWithRetry(identity: identity, generation: generation)
         guard generation == sessionGeneration else { return }
 
         syncJoinedRooms(joinedRoomsStore.joined)
 
         await presenceManager.startAuthenticatedSession()
+    }
+
+    func makeRoomRemovalHandler(for joinedRoomsStore: JoinedRoomsSessionStoring)
+        -> @MainActor @Sendable (String, RealtimeRoomMembershipRemovalEvent) -> Void {
+        let sessionID = UUID()
+        roomRemovalSessionID = sessionID
+        return { [weak self, weak joinedRoomsStore] uid, event in
+            guard let self, self.roomRemovalSessionID == sessionID, self.currentUserProvider.canonicalUserID == uid,
+                  event.reason == "room_banned" else { return }
+            joinedRoomsStore?.confirmNonmember(event.roomID)
+            self.removeJoinedRoom(event.roomID)
+        }
     }
 
     private func connectSocketWithRetry(identity: SocketSessionIdentity, generation: Int) async {
@@ -99,6 +108,7 @@ final class AppSessionRuntime {
     }
 
     func stopAuthenticatedSession() async {
+        roomRemovalSessionID = nil
         sessionGeneration += 1
         let generation = sessionGeneration
         runtimeJoinedRooms.removeAll()

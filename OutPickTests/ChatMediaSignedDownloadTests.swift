@@ -355,6 +355,34 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
         XCTAssertEqual(repository.calls, 3)
     }
 
+    func testExpiredBundleSwitchingToFilesCannotRenewTwice() async throws {
+        let now = Date()
+        let expiry = now.addingTimeInterval(600)
+        let repository = MediaURLSpy(now: { now }, expiry: expiry)
+        repository.bundle = [.init(attachmentID: "attachment", generation: "123", range: 0..<4,
+                                  sha256: String(repeating: "0", count: 64))]
+        repository.switchToFilesOnRetry = true
+        let http = MediaHTTPSpy()
+        let expired = Data("<Error><Code>AccessDenied</Code><Message>Request has expired.</Message></Error>".utf8)
+        http.onDownload = { _ in 403 }
+        http.body = { _ in expired }
+        let service = ChatMediaSignedDownloadService(repository: repository, http: http, stream: { request in
+            ChatStorageStream { continuation in
+                continuation.yield(.response(HTTPURLResponse(url: request.url!, statusCode: 403,
+                    httpVersion: "HTTP/1.1", headerFields: nil)!))
+                continuation.yield(.bytes(expired))
+                continuation.finish()
+            }
+        }, now: { now.addingTimeInterval(2) })
+        let path = resource(expiry: expiry).path.replacingOccurrences(of: "display", with: "thumbnail")
+        service.register(.init(path: path, version: "123", mediaExpiresAt: expiry))
+        do { _ = try await service.data(path: path, maxBytes: 4); XCTFail("두 번째 만료 뒤 다운로드 성공") }
+        catch { XCTAssertEqual(error as? ChatVideoPlaybackError, .temporarilyUnavailable) }
+        XCTAssertEqual(repository.calls, 2)
+        XCTAssertEqual(http.calls, 1)
+        XCTAssertTrue(http.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     func testMissingThumbnailBundleNeverRenews() async throws {
         let now = Date()
         for status in [404, 410] {
@@ -539,11 +567,15 @@ final class ChatMediaSignedDownloadTests: XCTestCase {
 
 @MainActor
 final class MediaURLSpy: ChatMediaURLRepository {
+    var switchToFilesOnRetry = false
     var bundle: [ChatThumbnailEntry] = []
     var requests: [[String]] = []
     func issueThumbnails(_ requests: [ChatMediaURLRequest]) async throws -> ChatThumbnailResponse {
         self.requests.append(requests.map(\.attachmentID))
         let ticket = try await issue(requests[0])
+        if switchToFilesOnRetry && self.requests.count > 1 {
+            return .files([requests[0].attachmentID: ticket])
+        }
         return .bundle(ticket, size: 4, entries: bundle.filter { entry in
             requests.contains { $0.attachmentID == entry.attachmentID }
         })

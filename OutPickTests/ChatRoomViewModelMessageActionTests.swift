@@ -12,6 +12,50 @@ import Testing
 
 @MainActor
 struct ChatRoomViewModelMessageActionTests {
+    @Test func lateAccessResultCannotRemoveMembershipRestoredByAnotherScreen() async throws {
+        let store = JoinedRoomsSessionStore()
+        store.add("room-1")
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (replies, reply) = AsyncStream<ChatRoomAccessStatus>.makeStream()
+        let access = DelayedRoomAccess {
+            signal.yield()
+            return await replies.first(where: { _ in true }) ?? .closed
+        }
+        let original = makeViewModel(joinedRoomsStore: store, memberModerationUseCase: access)
+        let second = makeViewModel(joinedRoomsStore: store, memberModerationUseCase: access)
+        let request = Task { try await original.loadMyRoomAccess() }
+        for await _ in started { break }
+        signal.finish()
+        store.remove("room-1")
+        store.add("room-1")
+        reply.yield(.joinable)
+        reply.finish()
+        do { _ = try await request.value; Issue.record("이전 참여 상태가 반환됨") }
+        catch { #expect(error is CancellationError) }
+        #expect(second.isCurrentUserParticipant)
+        #expect(store.canPlayVideo(in: "room-1"))
+    }
+
+    @Test func backgroundSuspensionKeepsRoomRemovalHandlerUntilLoginChanges() async {
+        let socket = RealtimeSocketService(gapRecoveryLoader: UnavailableChatRealtimeGapRecoveryLoader())
+        let runtime = AppSessionRuntime(realtimeSocketService: socket, currentUserProvider: CurrentUserProviderStub(),
+                                        bannerManager: BannerManager())
+        let store = JoinedRoomsSessionStore()
+        let event = RealtimeRoomMembershipRemovalEvent(roomID: "room-1", reason: "room_banned", stateVersion: 1)
+        store.add(event.roomID)
+        let handler = runtime.makeRoomRemovalHandler(for: store)
+        #expect(await runtime.suspendForSessionEnd())
+        handler("user-1", event)
+        #expect(!store.contains(event.roomID))
+        store.add(event.roomID)
+        let current = runtime.makeRoomRemovalHandler(for: store)
+        handler("user-1", event)
+        current("user-2", event)
+        #expect(store.contains(event.roomID))
+        current("user-1", event)
+        #expect(!store.contains(event.roomID))
+    }
+
     @Test func offlineHidesPartialRetryAndReconnectRestoresPendingRange() async throws {
         let network = PageNetworkStatusStub()
         let spy = ChatRoomMessageUseCaseSpy()
@@ -521,6 +565,8 @@ struct ChatRoomViewModelMessageActionTests {
         messageUseCase: ChatRoomMessageUseCaseProtocol = ChatRoomMessageUseCaseSpy(),
         lifecycleUseCase: ChatRoomLifecycleUseCaseProtocol = ChatRoomLifecycleUseCaseSpy(),
         currentUserProvider: CurrentUserProviding = CurrentUserProviderStub(),
+        joinedRoomsStore: JoinedRoomsSessionStoring? = nil,
+        memberModerationUseCase: ChatRoomMemberModerationUseCaseProtocol? = nil,
         roomReadStateStore: ChatRoomReadStateStore? = nil,
         userBlockVisibilityStore: any UserBlockVisibilityChecking = UserBlockVisibilityStore(),
         networkStatusProvider: NetworkStatusProviding? = nil
@@ -534,8 +580,10 @@ struct ChatRoomViewModelMessageActionTests {
             realtimeUseCase: ChatRoomRealtimeUseCaseStub(),
             runtimeUseCase: ChatRoomRuntimeUseCaseStub(),
             currentUserProvider: currentUserProvider,
+            joinedRoomsStore: joinedRoomsStore,
             roomReadStateStore: roomReadStateStore,
             userBlockVisibilityStore: userBlockVisibilityStore,
+            memberModerationUseCase: memberModerationUseCase,
             networkStatusProvider: networkStatusProvider
         )
     }
@@ -788,6 +836,17 @@ private struct ChatRoomRealtimeUseCaseStub: ChatRoomRealtimeUseCaseProtocol {
 
 private enum MessageActionTestError: Error {
     case unimplemented
+}
+
+private struct DelayedRoomAccess: ChatRoomMemberModerationUseCaseProtocol {
+    let receive: () async -> ChatRoomAccessStatus
+
+    func loadMyRoomAccess(roomID: String) async throws -> ChatRoomAccessStatus { await receive() }
+    func removeMember(roomID: String, targetUID: String, reasonCode: String) async throws -> ChatRoomMemberRemovalReceipt {
+        throw MessageActionTestError.unimplemented
+    }
+    func loadBans(roomID: String, cursor: String?) async throws -> ChatRoomBanPage { throw MessageActionTestError.unimplemented }
+    func unban(roomID: String, token: String) async throws { throw MessageActionTestError.unimplemented }
 }
 
 private struct CurrentUserProviderStub: CurrentUserProviding {

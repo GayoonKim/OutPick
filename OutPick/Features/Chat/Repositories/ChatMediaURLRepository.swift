@@ -444,7 +444,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         try await downloadSingle(resource, maxBytes: maxBytes, to: destination)
     }
 
-    func downloadThumbnail(_ resource: ChatOriginalResource, ticket: ChatMediaURLTicket) async throws -> Data {
+    func downloadThumbnail(_ resource: ChatOriginalResource, ticket: ChatMediaURLTicket, allowRenewal: Bool = true) async throws -> Data {
         try validate(resource)
         try ticket.validateLifetime(isVideo: false)
         guard ticket.generation == resource.version,
@@ -456,13 +456,19 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
         scheduleExpiry()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
-        try await downloadSingle(resource, maxBytes: 4 * 1024 * 1024, to: file)
+        try await downloadSingle(resource, maxBytes: 4 * 1024 * 1024, to: file, initialTicket: ticket, allowRenewal: allowRenewal)
         return try Data(contentsOf: file)
     }
 
-    private func downloadSingle(_ resource: ChatOriginalResource, maxBytes: Int, to destination: URL) async throws {
+    private func downloadSingle(_ resource: ChatOriginalResource, maxBytes: Int, to destination: URL,
+                                initialTicket: ChatMediaURLTicket? = nil, allowRenewal: Bool = true) async throws {
         for attempt in 0..<2 {
-            let ticket = try await ticket(for: resource, forceRefresh: attempt > 0)
+            let ticket: ChatMediaURLTicket
+            if attempt == 0, let initialTicket {
+                ticket = initialTicket
+            } else {
+                ticket = try await self.ticket(for: resource, forceRefresh: attempt > 0)
+            }
 #if DEBUG
             try await boundaryQA?.beforeDownload(resource, ticket: ticket, attempt: attempt)
 #endif
@@ -500,7 +506,7 @@ final class ChatMediaSignedDownloadService: ChatVideoChunkReading {
                 throw error
             }
             if ChatMediaHTTPErrorKind.classify(status: status, file: temporary).isExpiry(status: status) {
-                guard attempt == 0 else { throw ChatVideoPlaybackError.temporarilyUnavailable }
+                guard attempt == 0, allowRenewal else { throw ChatVideoPlaybackError.temporarilyUnavailable }
 #if DEBUG
                 if let boundaryQA, boundaryQA.matches(resource) { boundaryQA.event("renewing") }
 #endif

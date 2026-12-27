@@ -95,7 +95,7 @@ final class ChatThumbnailDownloads {
                             continue
                         }
                         do {
-                            let data = try await service.downloadThumbnail(item.resource, ticket: ticket)
+                            let data = try await service.downloadThumbnail(item.resource, ticket: ticket, allowRenewal: attempt == 0)
                             finish(id, .success(data))
                         } catch { finish(id, .failure(error)) }
                     }

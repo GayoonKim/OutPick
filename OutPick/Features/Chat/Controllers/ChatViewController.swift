@@ -1908,7 +1908,17 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     func loadRoomAccessAfterOutgoingFailure() async -> ChatRoomAccessStatus? {
-        try? await chatRoomViewModel.loadMyRoomAccess()
+        let generation = roomAccessGeneration
+        guard let status = try? await chatRoomViewModel.loadMyRoomAccess(),
+              generation == roomAccessGeneration, !mediaSessionInvalidated, !Task.isCancelled else { return nil }
+        if status != .member, chatRoomViewModel.isCurrentUserParticipant {
+            if status == .banned {
+                isMembershipRemovedByModeration = true
+                roomAccessPresentation = .banned
+            }
+            handleRoomMembershipProjectionRemoved(roomID: chatRoomViewModel.roomID)
+        }
+        return status
     }
     
     //MARK: 커스텀 내비게이션 바

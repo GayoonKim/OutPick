@@ -271,7 +271,13 @@ final class ChatRoomViewModel {
         guard let memberModerationUseCase else {
             return isCurrentUserParticipant ? .member : .joinable
         }
-        return try await memberModerationUseCase.loadMyRoomAccess(roomID: roomID)
+        // 같은 방을 다른 화면에서 다시 참여한 경우 이전 참여 상태의 응답을 폐기한다.
+        let revision = joinedRoomsStore?.membershipRevision(for: roomID)
+        let status = try await memberModerationUseCase.loadMyRoomAccess(roomID: roomID)
+        guard lifecycleUseCase.isSessionActive, revision == joinedRoomsStore?.membershipRevision(for: roomID) else {
+            throw CancellationError()
+        }
+        return status
     }
 
     func refreshMediaMessages(_ messages: [ChatMessage], onUpdate: (ChatMessage, ChatMessage) -> Void) async throws {
