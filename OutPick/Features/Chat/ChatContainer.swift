@@ -16,6 +16,41 @@ final class ChatContainer {
 
     func trackMediaSession(of controller: ChatViewController) {
         chatControllers.add(controller)
+        controller.mediaFeedbackPresenter = { [weak self, weak controller] in
+            guard let self, let controller else { return nil }
+            return self.chatControllers.allObjects.first {
+                $0.room?.id == controller.room?.id && $0.viewIfLoaded?.window != nil && !$0.mediaSessionInvalidated
+            }
+        }
+        // 같은 방을 다시 열어도 먼저 시작한 작업의 소유자는 기존 화면이다.
+        controller.otherMediaOwner = { [weak self, weak controller] messageID in
+            guard let self, let controller else { return nil }
+            return self.chatControllers.allObjects.first {
+                $0 !== controller && $0.room?.id == controller.room?.id && !$0.mediaSessionInvalidated
+                    && $0.pendingMediaUploadStore.uploadState(for: messageID)?.presentationState == .inProgress
+            }
+        }
+        controller.onMediaStateChanged = { [weak self, weak controller] messageID, removed in
+            guard let self, let controller else { return }
+            for other in self.chatControllers.allObjects where other !== controller && other.room?.id == controller.room?.id {
+                guard other.viewIfLoaded?.window != nil, !other.mediaSessionInvalidated,
+                      other.stagedMessageForOutbox(messageID: messageID)?.seq == 0 else { continue }
+                if removed {
+                    other.removeMessageFromWindow(messageID: messageID)
+                } else {
+                    other.reconfigureMessageItem(messageID: messageID)
+                }
+            }
+        }
+        controller.onMediaPublished = { [weak self, weak controller] message in
+            guard let self, let controller, !controller.mediaSessionInvalidated else { return }
+            for other in self.chatControllers.allObjects where other !== controller && other.room?.id == message.roomID {
+                // 취소 시 임시 메시지를 먼저 지웠더라도 서버에서 게시가 확인되면 수신 경로로 복원한다.
+                guard other.viewIfLoaded?.window != nil, !other.mediaSessionInvalidated, !other.mediaSessionStopped,
+                      (other.stagedMessageForOutbox(messageID: message.ID)?.seq ?? 0) == 0 else { continue }
+                await other.handleIncomingMessage(message)
+            }
+        }
         switch networkPhase {
         case .offline: controller.pauseForNetworkLoss()
         case .checking: controller.beginMediaReconnection()

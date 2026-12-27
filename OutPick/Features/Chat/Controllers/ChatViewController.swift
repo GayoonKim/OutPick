@@ -95,6 +95,10 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     typealias PendingImageUploadState = ChatPendingMediaUploadState
     let pendingMediaUploadStore = ChatPendingMediaUploadStore()
+    var otherMediaOwner: ((String) -> ChatViewController?)?
+    var onMediaStateChanged: ((String, Bool) -> Void)?
+    var onMediaPublished: ((ChatMessage) async -> Void)?
+    var mediaFeedbackPresenter: (() -> UIViewController?)?
     let mediaUploadUseCase: ChatMediaUploadUseCaseProtocol
     let outgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol
     let mediaSelectionUseCase: ChatMediaSelectionUseCase
@@ -110,7 +114,6 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     var mediaConfirmationsInFlight: Set<String> = []
     var mediaRetryIDs: Set<String> = []
     private var mediaRestartIDs: Set<String> = []
-    var suspendedBeforeUpload = Set<String>()
     var mediaDeletingSelectionIDs: Set<String> = []
     
     // MARK: - Managers (의존성 주입)
@@ -2271,6 +2274,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         case .copy:
             handleCopy(message: message)
         case .delete:
+            guard otherMediaOwner?(message.ID) == nil else { return }
             if message.isFailed {
                 ConfirmView.present(
                     in: view,
@@ -2442,8 +2446,11 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     }
 
     @MainActor
-    private func performLocalFailedMessageDelete(_ message: ChatMessage, canceling: Bool = false) {
+    private func performLocalFailedMessageDelete(
+        _ message: ChatMessage, canceling: Bool = false, feedbackPresenter: UIViewController? = nil
+    ) {
         guard let current = messageWindowStore.message(for: message.ID), current.seq <= 0,
+              otherMediaOwner?(message.ID) == nil,
               !mediaConfirmationsInFlight.contains(message.ID),
               !mediaSessionInvalidated, !pendingMediaUploadStore.isServerReady(message.ID) else { return }
         if canceling {
@@ -2452,11 +2459,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
             guard current.isFailed || pendingMediaUploadStore.uploadState(for: message.ID) == .expired else { return }
         }
         guard mediaDeletingSelectionIDs.insert(message.ID).inserted else { return }
-        suspendedBeforeUpload.remove(message.ID)
-        let selectionTask = mediaSelectionTasks[message.ID]
-        selectionTask?.cancel()
-        let uploadTask = pendingMediaUploadStore.cancelTask(for: message.ID)
-        Task { [weak self] in
+        Task { [weak self, weak feedbackPresenter] in
             guard let self else { return }
             defer { self.mediaDeletingSelectionIDs.remove(message.ID) }
             if canceling {
@@ -2465,15 +2468,20 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 } catch {
                     guard !self.mediaSessionInvalidated else { return }
                     AlertManager.showAlertNoHandler(title: "전송 취소를 저장하지 못했어요",
-                        message: "저장 공간을 확인한 뒤 다시 시도해 주세요.", viewController: self)
+                        message: "전송이 계속될 수 있어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.",
+                        viewController: feedbackPresenter ?? self)
                     return
                 }
             }
             guard !self.mediaSessionInvalidated, !self.mediaConfirmationsInFlight.contains(current.ID),
                   (self.stagedMessageForOutbox(messageID: current.ID)?.seq ?? 0) <= 0 else { return }
+            let selectionTask = self.mediaSelectionTasks[message.ID]
+            selectionTask?.cancel()
+            let uploadTask = self.pendingMediaUploadStore.cancelTask(for: message.ID)
             self.pendingMediaUploadStore.completeImageUpload(for: current.ID)
             self.pendingMediaUploadStore.completeVideoUpload(for: current.ID)
             self.removeMessageFromWindow(messageID: current.ID)
+            self.onMediaStateChanged?(current.ID, true)
             await selectionTask?.value
             await uploadTask?.value
             guard !self.mediaSessionInvalidated else { return }
@@ -2672,12 +2680,12 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     @MainActor
     func setPendingImageUploadState(_ state: PendingImageUploadState, for messageID: String) {
         guard !mediaSessionInvalidated else { return }
-        if state.presentationState == .failure { suspendedBeforeUpload.remove(messageID) }
         if pendingMediaUploadStore.isServerReady(messageID), state.presentationState == .failure { return }
         guard pendingMediaUploadStore.imageUploadState(for: messageID) != nil,
               (messageWindowStore.message(for: messageID)?.seq ?? 0) == 0 else { return }
         let previousPresentation = pendingMediaUploadStore.uploadState(for: messageID)?.presentationState
         pendingMediaUploadStore.setImageUploadState(state, for: messageID)
+        onMediaStateChanged?(messageID, false)
         _ = messageWindowStore.updateMessage(id: messageID) { message in
             message.isFailed = (state == .failed)
         }
@@ -2728,10 +2736,18 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: snapshot)
     }
 
-    func markOutgoingMessageFailed(_ message: ChatMessage, error: Error?) async {
-        guard !mediaSessionInvalidated else { return }
-        guard (messageWindowStore.message(for: message.ID)?.seq ?? 0) == 0 else { return }
-        await outgoingOutboxUseCase.markFailed(message: message, error: error)
+    @discardableResult
+    func markOutgoingMessageFailed(_ message: ChatMessage, error: Error?) async -> Bool {
+        guard !mediaSessionInvalidated, (messageWindowStore.message(for: message.ID)?.seq ?? 0) == 0 else { return false }
+        if await outgoingOutboxUseCase.markFailed(message: message, error: error) { return true }
+        guard canContinuePendingMedia(message.ID), !mediaDeletingSelectionIDs.contains(message.ID) else { return false }
+        // 실패 기록까지 저장하지 못하면 기존 대기 기록이 복원될 수 있다.
+        AlertManager.showAlertNoHandler(
+            title: "전송 상태를 저장하지 못했어요",
+            message: "저장 공간을 확인해 주세요. 같은 계정으로 채팅방을 다시 열면 전송이 이어질 수 있어요.",
+            viewController: mediaFeedbackPresenter?() ?? self
+        )
+        return false
     }
 
     @MainActor
@@ -2765,12 +2781,12 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     @MainActor
     func setPendingVideoUploadState(_ state: PendingImageUploadState, for messageID: String) {
         guard !mediaSessionInvalidated else { return }
-        if state.presentationState == .failure { suspendedBeforeUpload.remove(messageID) }
         if pendingMediaUploadStore.isServerReady(messageID), state.presentationState == .failure { return }
         guard pendingMediaUploadStore.videoUploadState(for: messageID) != nil,
               (messageWindowStore.message(for: messageID)?.seq ?? 0) == 0 else { return }
         let previousPresentation = pendingMediaUploadStore.uploadState(for: messageID)?.presentationState
         pendingMediaUploadStore.setVideoUploadState(state, for: messageID)
+        onMediaStateChanged?(messageID, false)
         _ = messageWindowStore.updateMessage(id: messageID) { message in
             message.isFailed = (state == .failed)
         }
@@ -2905,13 +2921,18 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
                 ) else { continue }
 
                 let session = await self.outgoingOutboxUseCase.mediaSessionPayload(messageID: record.messageID)
+                // 방을 나갔다 다시 열어도 이전 화면의 전송은 공용 대기열에서 계속 진행된다.
+                let hasOwner = await self.mediaUploadUseCase.hasUploadInProgress(uploadID: record.messageID)
                 // 조회 중 취소된 작업과 진행 중인 전송은 어떤 복원 경로에서도 다시 등록하지 않는다.
                 guard !Task.isCancelled, !self.mediaSessionInvalidated, !self.mediaSessionStopped else { return }
+                if hasOwner || self.otherMediaOwner?(record.messageID) != nil {
+                    self.reconfigureMessageItem(messageID: record.messageID)
+                    continue
+                }
                 guard !self.mediaDeletingSelectionIDs.contains(record.messageID),
                       self.pendingMediaUploadStore.uploadState(for: record.messageID) == nil else { continue }
-                if self.suspendedBeforeUpload.remove(record.messageID) != nil, record.stage == .needsUpload,
-                   let version = LoginManager.shared.activeSessionVersion, record.sessionVersion == version,
-                   session == nil, self.stageRestoredPendingMedia(retry, room: room) {
+                if session == nil, record.canResumeWaitingUpload(sessionVersion: LoginManager.shared.activeSessionVersion) {
+                    guard self.stageRestoredPendingMedia(retry, room: room) else { continue }
                     self.resumePendingUpload(retry, clientMutationID: record.clientMutationID ?? UUID().uuidString)
                     continue
                 }
@@ -3189,6 +3210,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
         let hadPendingState = pendingMediaUploadStore.imageUploadState(for: messageID) != nil
         #endif
         pendingMediaUploadStore.completeImageUpload(for: messageID)
+        onMediaStateChanged?(messageID, false)
         if !updateVisibleRecoveryIfPossible(messageID: messageID) {
             reconfigureMessageItem(messageID: messageID)
         }
@@ -3202,6 +3224,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     @MainActor
     func finishPendingVideoUpload(messageID: String) {
         pendingMediaUploadStore.completeVideoUpload(for: messageID)
+        onMediaStateChanged?(messageID, false)
         if !updateVisibleRecoveryIfPossible(messageID: messageID) {
             reconfigureMessageItem(messageID: messageID)
         }
@@ -3237,7 +3260,9 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     @MainActor
     private func deletePendingMediaUpload(for messageID: String) {
         guard let message = messageWindowStore.message(for: messageID) else { return }
-        let canceling = canCancelMediaUpload(message)
+        let owner = otherMediaOwner?(messageID) ?? self
+        let canceling = owner.stagedMessageForOutbox(messageID: messageID).map { owner.canCancelMediaUpload($0) } ?? false
+        guard owner === self || canceling else { return }
         guard canceling || message.isFailed || pendingMediaUploadStore.uploadState(for: messageID) == .expired else { return }
         ConfirmView.present(
             in: view,
@@ -3246,9 +3271,9 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
             positiveTitle: canceling ? "전송 취소" : "삭제",
             style: .destructive,
             identifier: canceling ? "CancelMediaUploadConfirmView" : "DeleteFailedMediaUploadConfirmView",
-            onConfirm: { [weak self] in
+            onConfirm: { [weak owner, weak self] in
                 Task { @MainActor in
-                    self?.performLocalFailedMessageDelete(message, canceling: canceling)
+                    owner?.performLocalFailedMessageDelete(message, canceling: canceling, feedbackPresenter: self)
                 }
             }
         )
@@ -3256,7 +3281,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func retryPendingMediaUpload(for messageID: String) {
-        guard canSendInRoom else { return }
+        guard canSendInRoom, otherMediaOwner?(messageID) == nil else { return }
         guard let message = messageWindowStore.message(for: messageID),
               message.isFailed || pendingMediaUploadStore.uploadState(for: messageID) == .expired else {
             return
@@ -3278,7 +3303,7 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
 
     @MainActor
     private func performPendingMediaUploadRetry(for messageID: String) {
-        guard canSendInRoom else { return }
+        guard canSendInRoom, otherMediaOwner?(messageID) == nil else { return }
         guard mediaRetryIDs.insert(messageID).inserted else { return }
         let generation = mediaReconnect.generation
         Task { [weak self] in
@@ -3503,7 +3528,8 @@ class ChatViewController: UIViewController, UINavigationControllerDelegate, Chat
     private func pendingRecoveryState(for messageID: String) -> ChatMessageCell.MediaUploadRecoveryState? {
         if mediaStagingIDs.contains(messageID) { return .preparing }
         if pendingMediaUploadStore.isServerReady(messageID) || mediaSelectionTasks[messageID] != nil { return .confirming }
-        guard let state = pendingMediaUploadStore.uploadState(for: messageID) else {
+        let owner = otherMediaOwner?(messageID) ?? self
+        guard let state = owner.pendingMediaUploadStore.uploadState(for: messageID) else {
             guard let message = messageWindowStore.message(for: messageID), message.isFailed,
                   !message.attachments.isEmpty else { return nil }
             return .failed

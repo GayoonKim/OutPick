@@ -84,12 +84,21 @@ final class GRDBChatOutgoingOutboxStore: ChatOutgoingOutboxPersisting {
             // Socket 확정 뒤 늦은 status/error 저장이 outbox를 되살리지 못하게 한다.
             guard try Int.fetchOne(db, sql: "SELECT 1 FROM chatMessage WHERE roomID = ? AND id = ? AND seq > 0",
                 arguments: [record.roomID, record.messageID]) == nil else { return }
-            if let existing = try Row.fetchOne(db, sql: "SELECT processingStatus, lastError FROM chatOutgoingOutbox WHERE messageID = ?",
+            var record = record
+            if let existing = try Row.fetchOne(db, sql: "SELECT processingStatus, lastError, uploadID, clientMutationID, sessionPayloadJSON FROM chatOutgoingOutbox WHERE messageID = ?",
                 arguments: [record.messageID]) {
                 if existing["processingStatus"] as String? == "ready",
                    record.processingStatus != "ready" || record.stage == .failed { return }
                 if existing["lastError"] as String? == "media_cleanup_pending",
                    record.lastError != "media_cleanup_pending", record.processingStatus != "ready" { return }
+                // 취소를 읽은 뒤 예약 식별자가 먼저 저장됐으면 같은 예약으로 취소한다.
+                if record.lastError == "media_cleanup_pending", record.sessionPayloadJSON == nil {
+                    record.uploadID = existing["uploadID"]
+                    record.clientMutationID = existing["clientMutationID"]
+                    record.sessionPayloadJSON = existing["sessionPayloadJSON"]
+                }
+            } else if record.lastError == "media_cleanup_pending" {
+                return
             }
             try db.execute(sql: """
                 INSERT OR REPLACE INTO chatOutgoingOutbox
@@ -155,7 +164,7 @@ final class GRDBChatOutgoingOutboxStore: ChatOutgoingOutboxPersisting {
             try self.session?.requireCurrent(in: db)
             let rows = try Row.fetchAll(
                 db,
-                sql: "SELECT * FROM chatOutgoingOutbox WHERE roomID = ?",
+                sql: "SELECT * FROM chatOutgoingOutbox WHERE roomID = ? ORDER BY createdAt, rowid",
                 arguments: [roomID]
             )
             return rows.map { row in

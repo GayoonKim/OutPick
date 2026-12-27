@@ -256,8 +256,19 @@ struct ChatOutgoingOutboxUseCaseTests {
         let useCase = makeUseCase(persistence: persistence)
         let message = makeMessage(id: "interrupted")
         await useCase.stageImageMessage(message, pairs: [try makeProcessedImage()])
-        await useCase.markMediaAttempt(messageID: message.ID, clientMutationID: "mutation", kind: "images")
+        let waiting = try #require(await persistence.record(messageID: message.ID))
+        #expect(waiting.stage == .waitingForTurn)
+        await persistence.failNextSave()
+        await #expect(throws: TestError.self) {
+            try await useCase.markMediaAttempt(messageID: message.ID, clientMutationID: "mutation", kind: "images")
+        }
+        #expect(await persistence.record(messageID: message.ID) == waiting)
+        await persistence.failNextSave()
+        #expect(await useCase.markFailed(message: message, error: TestError.unimplemented) == false)
+        #expect(await persistence.record(messageID: message.ID) == waiting)
+        try await useCase.markMediaAttempt(messageID: message.ID, clientMutationID: "mutation", kind: "images")
         let restored = try #require(await persistence.record(messageID: message.ID))
+        #expect(restored.stage == .needsUpload)
         #expect(!restored.requiresManualMediaRetryAfterRestore)
         let session = try #require(await useCase.mediaSessionPayload(messageID: message.ID))
         #expect(session.uploadID == message.ID)
@@ -359,6 +370,11 @@ struct ChatOutgoingOutboxUseCaseTests {
 }
 
 private actor ChatOutgoingOutboxPersistenceFake: ChatOutgoingOutboxPersisting, ChatFailedOutgoingMessagePersisting {
+    private var shouldFailNextSave = false
+
+    func failNextSave() {
+        shouldFailNextSave = true
+    }
     private var records: [String: ChatOutgoingOutboxRecord] = [:]
     private var messages: [String: ChatMessage] = [:]
 
@@ -377,6 +393,10 @@ private actor ChatOutgoingOutboxPersistenceFake: ChatOutgoingOutboxPersisting, C
     }
 
     func saveOutgoingOutboxRecord(_ record: ChatOutgoingOutboxRecord) async throws {
+        if shouldFailNextSave {
+            shouldFailNextSave = false
+            throw TestError.unimplemented
+        }
         records[record.messageID] = record
     }
 

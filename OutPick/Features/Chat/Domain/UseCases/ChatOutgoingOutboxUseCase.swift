@@ -23,12 +23,12 @@ protocol ChatOutgoingOutboxUseCaseProtocol {
     func markImageUploadCompleted(messageID: String, attachments: [Attachment]) async
     func markVideoUploadCompleted(messageID: String, payload: VideoMetaPayload) async
     func markMediaReservation(messageID: String, reservation: ChatMediaUploadReservation) async
-    func markMediaAttempt(messageID: String, clientMutationID: String, kind: String) async
+    func markMediaAttempt(messageID: String, clientMutationID: String, kind: String) async throws
     func markMediaProcessing(messageID: String, snapshot: ChatMediaProcessingSnapshot) async
     func markMediaRestoreRequiresManualRetry(messageID: String) async
     func mediaSessionPayload(messageID: String) async -> ChatMediaUploadSessionPayload?
     func pendingMediaRecords(roomID: String) async -> [ChatOutgoingOutboxRecord]
-    func markFailed(message: ChatMessage, error: Error?) async
+    @discardableResult func markFailed(message: ChatMessage, error: Error?) async -> Bool
     func retryPayload(for message: ChatMessage, room: ChatRoom) async -> ChatOutgoingOutboxRetryPayload?
     func retryPayload(messageID: String, room: ChatRoom) async -> ChatOutgoingOutboxRetryPayload?
     func completeServerConfirmedMessage(_ message: ChatMessage) async
@@ -40,10 +40,6 @@ protocol ChatOutgoingOutboxUseCaseProtocol {
 
 protocol ChatServerConfirmedMessageReconciling {
     func reconcileServerConfirmedMessages(_ messages: [ChatMessage]) async throws
-}
-
-extension ChatOutgoingOutboxUseCaseProtocol {
-    func markMediaAttempt(messageID: String, clientMutationID: String, kind: String) async {}
 }
 
 final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatServerConfirmedMessageReconciling {
@@ -127,7 +123,7 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
             messageID: message.ID,
             roomID: message.roomID,
             kind: .images,
-            stage: .needsUpload,
+            stage: .waitingForTurn,
             localPayloadJSON: encodeToString(payload),
             uploadedPayloadJSON: nil,
             error: nil
@@ -160,7 +156,7 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
             messageID: message.ID,
             roomID: message.roomID,
             kind: .video,
-            stage: .needsUpload,
+            stage: .waitingForTurn,
             localPayloadJSON: encodeToString(payload),
             uploadedPayloadJSON: nil,
             error: nil
@@ -199,14 +195,32 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
         }
     }
 
-    func markMediaAttempt(messageID: String, clientMutationID: String, kind: String) async {
-        guard var record = try? await outboxPersistence.fetchOutgoingOutboxRecord(messageID: messageID) else { return }
-        guard record.stage != .canceled, record.processingStatus != "ready" else { return }
+    func markMediaAttempt(messageID: String, clientMutationID: String, kind: String) async throws {
+        guard var record = try await outboxPersistence.fetchOutgoingOutboxRecord(messageID: messageID),
+              [.waitingForTurn, .needsUpload, .uploading].contains(record.stage),
+              record.processingStatus != "ready", record.kind.rawValue == kind else {
+            throw ChatMediaUploadError.invalidUploadContract
+        }
+        if let saved: ChatMediaUploadSessionPayload = decodeFromString(record.sessionPayloadJSON) {
+            guard saved.uploadID == messageID, saved.clientMutationID == clientMutationID,
+                  saved.kind == kind else { throw ChatMediaUploadError.invalidUploadContract }
+            return
+        }
+        guard record.sessionPayloadJSON == nil, record.uploadID == nil else {
+            throw ChatMediaUploadError.invalidUploadContract
+        }
+        if record.stage == .waitingForTurn { record.stage = .needsUpload }
         record.uploadID = messageID
         record.clientMutationID = clientMutationID
         record.sessionPayloadJSON = encodeToString(ChatMediaUploadSessionPayload(uploadID: messageID,
             clientMutationID: clientMutationID, kind: kind, expiresAt: dateProvider().addingTimeInterval(24 * 60 * 60)))
-        try? await outboxPersistence.saveOutgoingOutboxRecord(record)
+        try await outboxPersistence.saveOutgoingOutboxRecord(record)
+        // 취소나 게시 확정이 먼저 처리되면 저장소가 늦은 쓰기를 무시할 수 있다.
+        guard let saved = try await outboxPersistence.fetchOutgoingOutboxRecord(messageID: messageID),
+              saved.stage == record.stage, saved.uploadID == messageID,
+              saved.clientMutationID == clientMutationID, saved.sessionPayloadJSON == record.sessionPayloadJSON else {
+            throw ChatMediaUploadError.invalidUploadContract
+        }
     }
 
     func markMediaReservation(messageID: String, reservation: ChatMediaUploadReservation) async {
@@ -329,14 +343,16 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
         }
     }
 
-    func markFailed(message: ChatMessage, error: Error?) async {
+    @discardableResult
+    func markFailed(message: ChatMessage, error: Error?) async -> Bool {
         guard var record = try? await outboxPersistence.fetchOutgoingOutboxRecord(messageID: message.ID) else {
+            guard message.attachments.isEmpty else { return false }
             var failedMessage = message
             failedMessage.isFailed = true
             await stageTextMessage(failedMessage)
-            return
+            return true
         }
-        guard record.processingStatus != "ready" else { return }
+        guard record.processingStatus != "ready", record.stage != .canceled else { return false }
         var failedMessage = message
         failedMessage.isFailed = true
         failedMessage.attachments = displayAttachments(for: record, fallback: message.attachments)
@@ -348,7 +364,13 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
         record.terminalAt = record.stage == .failed ? now : nil
         // 응답 유실도 같은 서버 identity로 확인할 수 있어야 한다.
         record.lastError = error?.localizedDescription
-        try? await outboxPersistence.saveOutgoingOutboxRecord(record)
+        do {
+            try await outboxPersistence.saveOutgoingOutboxRecord(record)
+            let saved = try await outboxPersistence.fetchOutgoingOutboxRecord(messageID: message.ID)
+            return saved?.stage == record.stage
+        } catch {
+            return false
+        }
     }
 
     func retryPayload(for message: ChatMessage, room: ChatRoom) async -> ChatOutgoingOutboxRetryPayload? {
@@ -422,10 +444,13 @@ final class ChatOutgoingOutboxUseCase: ChatOutgoingOutboxUseCaseProtocol, ChatSe
 
     func recordMediaCancellation(messageID: String) async throws {
         guard var record = try await outboxPersistence.fetchOutgoingOutboxRecord(messageID: messageID),
-              record.processingStatus != "ready", record.lastError != "media_cleanup_pending" else { return }
+              record.processingStatus != "ready" else { throw ChatMediaUploadError.invalidUploadContract }
+        if record.lastError == "media_cleanup_pending" { return }
         record.stage = .canceled
         record.lastError = "media_cleanup_pending"
         try await outboxPersistence.saveOutgoingOutboxRecord(record)
+        guard let saved = try await outboxPersistence.fetchOutgoingOutboxRecord(messageID: messageID),
+              saved.lastError == "media_cleanup_pending" else { throw ChatMediaUploadError.invalidUploadContract }
     }
 
     func discardLocalDraft(roomID: String, messageID: String) async {

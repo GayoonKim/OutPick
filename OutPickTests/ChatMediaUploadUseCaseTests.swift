@@ -535,14 +535,22 @@ struct ChatMediaUploadUseCaseTests {
         defer { try? FileManager.default.removeItem(at: pair.originalFileURL) }
         for id in ["waiting", "reserved"] {
             await outbox.stageImageMessage(GRDBTestFixtures.message(id: id, seq: 0), pairs: [pair])
+            var cancellation = try #require(await store.fetchOutgoingOutboxRecord(messageID: id))
+            cancellation.stage = .canceled
+            cancellation.lastError = "media_cleanup_pending"
             if id == "reserved" {
-                await outbox.markMediaAttempt(messageID: id, clientMutationID: "mutation", kind: "images")
+                try await outbox.markMediaAttempt(messageID: id, clientMutationID: "mutation", kind: "images")
             }
             let stale = try #require(await store.fetchOutgoingOutboxRecord(messageID: id))
-            try await outbox.recordMediaCancellation(messageID: id)
+            if id == "reserved" {
+                try await store.saveOutgoingOutboxRecord(cancellation)
+            } else {
+                try await outbox.recordMediaCancellation(messageID: id)
+            }
             try await store.saveOutgoingOutboxRecord(stale)
             let pending = try #require(await store.fetchOutgoingOutboxRecord(messageID: id))
             #expect(pending.lastError == "media_cleanup_pending")
+            #expect(pending.sessionPayloadJSON == stale.sessionPayloadJSON)
         }
         sender.cancelResult = makeProcessingSnapshot(status: .canceled)
         let restored = await makeOutbox().pendingMediaRecords(roomID: "room-1")
@@ -570,7 +578,7 @@ struct ChatMediaUploadUseCaseTests {
                 messageID: id, roomID: "room-1", kind: .images, stage: .needsUpload,
                 createdAt: Date(), updatedAt: Date(), localPayloadJSON: "{}", uploadedPayloadJSON: nil, lastError: nil
             ))
-            await useCase.markMediaAttempt(messageID: id, clientMutationID: "mutation", kind: "images")
+            try await useCase.markMediaAttempt(messageID: id, clientMutationID: "mutation", kind: "images")
         }
         let message = GRDBTestFixtures.message(id: "upload-restore", seq: 0)
         sender.cancelResult = makeProcessingSnapshot(status: .ready)
@@ -734,9 +742,19 @@ struct ChatMediaUploadUseCaseTests {
 
     @Test func cancelledVideoReleasesSharedTurn() async throws {
         let turns = ChatMediaUploadTurnQueue()
-        let useCase = makeUseCase(sendingRepository: ChatMediaMessageSendingRepositorySpy(), uploadTurnQueue: turns)
+        let sender = ChatMediaMessageSendingRepositorySpy()
+        let useCase = makeUseCase(sendingRepository: sender, uploadTurnQueue: turns)
         let video = try makePreparedVideo()
         defer { try? FileManager.default.removeItem(at: video.compressedFileURL) }
+        await #expect(throws: TestError.self) {
+            try await useCase.enqueueVideoProcessing(
+                prepared: video, roomID: "room", uploadID: "before-reservation", clientMutationID: "mutation",
+                onWaitingForSlot: { throw TestError.unimplemented },
+                onReservation: { _ in }, onProgress: { _ in }
+            )
+        }
+        #expect(sender.reserveCalls.isEmpty)
+        await useCase.finishVideoUploadTurn(uploadID: "before-reservation")
         let task = Task {
             try await useCase.enqueueVideoProcessing(
                 prepared: video, roomID: "room", uploadID: "video", clientMutationID: "mutation",
@@ -748,6 +766,7 @@ struct ChatMediaUploadUseCaseTests {
             _ = try await task.value
             Issue.record("취소된 영상 전송이 완료되었습니다.")
         } catch is CancellationError {}
+        #expect(sender.reserveCalls.isEmpty)
         let snapshot = await turns.snapshot(lane: .images)
         #expect(snapshot.activeUploadIDs.isEmpty)
         #expect(snapshot.waitingUploadIDs.isEmpty)

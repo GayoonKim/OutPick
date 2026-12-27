@@ -15,6 +15,25 @@ struct GRDBChatOutgoingOutboxStoreTests {
             stage: .uploading, createdAt: Date(), updatedAt: Date(), localPayloadJSON: "{}",
             uploadedPayloadJSON: nil, lastError: nil)
         try await old.saveOutgoingOutboxRecord(draft)
+        let waiting = ChatOutgoingOutboxRecord(messageID: "waiting", roomID: "room-1", kind: .images,
+            stage: .waitingForTurn, createdAt: Date(), updatedAt: Date(), localPayloadJSON: "{}",
+            uploadedPayloadJSON: nil, lastError: nil)
+        try await old.saveOutgoingOutboxRecord(waiting)
+        try await store.activate(a)
+        let reopened = GRDBChatOutgoingOutboxStore(database: db, session: a)
+        let restored = try await reopened.fetchOutgoingOutboxRecords(roomID: "room-1")
+        #expect(restored.map(\.messageID) == ["draft", "waiting"])
+        var queued = try #require(restored.last)
+        #expect(queued.canResumeWaitingUpload(sessionVersion: a.version))
+        #expect(!queued.canResumeWaitingUpload(sessionVersion: nil))
+        #expect(!queued.canResumeWaitingUpload(sessionVersion: a.version + 1))
+        queued.stage = .needsUpload
+        #expect(!queued.canResumeWaitingUpload(sessionVersion: a.version))
+        #expect(queued.requiresManualMediaRetryAfterRestore)
+        queued.stage = .failed
+        #expect(!queued.canResumeWaitingUpload(sessionVersion: a.version))
+        queued.stage = .canceled
+        #expect(!queued.canResumeWaitingUpload(sessionVersion: a.version))
         let messages = GRDBChatMessageStore(database: db, localSession: a)
         try await messages.saveChatMessages([GRDBTestFixtures.message(id: "confirmed", seq: 42)])
         let directory = root.appendingPathComponent("ChatOutgoingOutbox/room-1/draft")

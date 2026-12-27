@@ -16,6 +16,7 @@ enum ChatMediaUploadError: Error {
 }
 
 protocol ChatMediaUploadUseCaseProtocol {
+    func hasUploadInProgress(uploadID: String) async -> Bool
     func beginProcessingBatch(uploadID: String) async throws
     func registerProcessingBatches(uploadIDs: [String]) async
     func confirmedMessage(roomID: String, messageID: String) async throws -> ChatMessage?
@@ -24,7 +25,7 @@ protocol ChatMediaUploadUseCaseProtocol {
         roomID: String,
         uploadID: String,
         clientMutationID: String,
-        onWaitingForSlot: @escaping () async -> Void,
+        onWaitingForSlot: @escaping () async throws -> Void,
         onReservation: @escaping (ChatMediaUploadReservation) async -> Void,
         onProgress: @escaping (Double) -> Void
     ) async throws -> ChatMediaProcessingSnapshot
@@ -34,7 +35,7 @@ protocol ChatMediaUploadUseCaseProtocol {
         roomID: String,
         uploadID: String,
         clientMutationID: String,
-        onWaitingForSlot: @escaping () async -> Void,
+        onWaitingForSlot: @escaping () async throws -> Void,
         onReservation: @escaping (ChatMediaUploadReservation) async -> Void,
         onProgress: @escaping (Double) -> Void
     ) async throws -> ChatMediaProcessingSnapshot
@@ -221,7 +222,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         roomID: String,
         uploadID: String,
         clientMutationID: String,
-        onWaitingForSlot: @escaping () async -> Void,
+        onWaitingForSlot: @escaping () async throws -> Void,
         onReservation: @escaping (ChatMediaUploadReservation) async -> Void,
         onProgress: @escaping (Double) -> Void
     ) async throws -> ChatMediaProcessingSnapshot {
@@ -250,7 +251,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         try await uploadTurnQueue.acquire(lane: .images, uploadID: uploadID)
         do {
             try Task.checkCancellation()
-            await onWaitingForSlot()
+            try await onWaitingForSlot()
             let result = try await enqueueProcessing(
                 sources: sources,
                 roomID: roomID,
@@ -273,7 +274,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         roomID: String,
         uploadID: String,
         clientMutationID: String,
-        onWaitingForSlot: @escaping () async -> Void,
+        onWaitingForSlot: @escaping () async throws -> Void,
         onReservation: @escaping (ChatMediaUploadReservation) async -> Void,
         onProgress: @escaping (Double) -> Void
     ) async throws -> ChatMediaProcessingSnapshot {
@@ -301,7 +302,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         try await uploadTurnQueue.acquire(lane: .images, uploadID: uploadID)
         do {
             try Task.checkCancellation()
-            await onWaitingForSlot()
+            try await onWaitingForSlot()
             let result = try await enqueueProcessing(
                 sources: [source, thumbnail],
                 roomID: roomID,
@@ -396,7 +397,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
         uploadID: String,
         clientMutationID: String,
         kind: String,
-        onWaitingForSlot: @escaping () async -> Void,
+        onWaitingForSlot: @escaping () async throws -> Void,
         onReservation: @escaping (ChatMediaUploadReservation) async -> Void,
         onProgress: @escaping (Double) -> Void
     ) async throws -> ChatMediaProcessingSnapshot {
@@ -417,7 +418,7 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
                 ) }
                 break
             } catch ChatMediaUploadReservationError.activeUploadLimit {
-                await onWaitingForSlot()
+                try await onWaitingForSlot()
                 let fallbackDelay = slotRetryDelays.last ?? 30
                 let delay = slotRetryDelays.isEmpty
                     ? fallbackDelay
@@ -527,6 +528,10 @@ final class ChatMediaUploadUseCase: ChatMediaUploadUseCaseProtocol {
 
     func finishImageUploadTurn(uploadID: String) async {
         await uploadTurnQueue.release(lane: .images, uploadID: uploadID)
+    }
+
+    func hasUploadInProgress(uploadID: String) async -> Bool {
+        await uploadTurnQueue.contains(lane: .images, uploadID: uploadID)
     }
 
     func registerProcessingBatches(uploadIDs: [String]) async {

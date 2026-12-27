@@ -117,7 +117,6 @@ extension ChatViewController {
         }
         let stopped = mediaSessionStopped || Task.isCancelled
         if stopped, DeviceSessionClient.isEnabled {
-            suspendedBeforeUpload.insert(id)
             await mediaUploadUseCase.finishImageUploadTurn(uploadID: id)
             return
         }
@@ -142,7 +141,6 @@ extension ChatViewController {
         guard !mediaSessionInvalidated else { return }
         mediaSessionInvalidated = true
         mediaReconnect.end()
-        suspendedBeforeUpload.removeAll()
         mediaReconnectTask?.cancel()
         mediaReconnectTask = nil
         mediaRestoreTask?.cancel()
@@ -158,11 +156,6 @@ extension ChatViewController {
         }
         #endif
         mediaSessionStopped = true
-        if !markFailed {
-            suspendedBeforeUpload.formUnion(pendingMediaUploadStore.activeMessageIDs.filter {
-                pendingMediaUploadStore.uploadState(for: $0) == .waitingForTurn
-            })
-        }
         mediaSelectionTasks.values.forEach { $0.cancel() }
         interruptedMediaTasks.append(contentsOf: pendingMediaUploadStore.cancelAllTasks())
         guard !mediaSessionInvalidated, markFailed else { return }
@@ -199,6 +192,7 @@ extension ChatViewController {
         func current() -> Bool {
             canSendInRoom && mediaReconnect.generation == generation &&
                 !Task.isCancelled && !mediaDeletingSelectionIDs.contains(messageID) &&
+                otherMediaOwner?(messageID) == nil &&
                 stagedMessageForOutbox(messageID: messageID)?.seq == 0
         }
         guard current() else { return false }
@@ -305,9 +299,12 @@ extension ChatViewController {
             pendingMediaUploadStore.completeImageUpload(for: messageID)
             pendingMediaUploadStore.completeVideoUpload(for: messageID)
             removeMessageFromWindow(messageID: messageID)
+            onMediaStateChanged?(messageID, true)
             return
         }
         await handleIncomingMessage(message)
+        guard !mediaSessionInvalidated, generation == mediaSessionGeneration, !Task.isCancelled else { return }
+        await onMediaPublished?(message)
     }
 
     func retryMediaSelection(_ selection: ChatMediaSelection, room: ChatRoom) {
