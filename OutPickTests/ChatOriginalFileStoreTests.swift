@@ -3,6 +3,78 @@ import Testing
 @testable import OutPick
 
 struct ChatOriginalFileStoreTests {
+    @Test func roomExitInvalidatesOnlyItsVideoOriginalsAcrossRestart() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let video = ChatOriginalResource(path: "rooms/one/messages/m/attachments/v/display", isVideo: true)
+        let other = ChatOriginalResource(path: "rooms/two/messages/m/attachments/v/display", isVideo: true)
+        let photo = ChatOriginalResource(path: "rooms/one/messages/m/attachments/p/display")
+        let thumb = ChatOriginalResource(path: "rooms/one/messages/m/attachments/v/thumbnail")
+        let accountB = f.makeService(account: "B")
+        let items = [(f.service, video), (f.service, other), (f.service, photo), (f.service, thumb), (accountB, video)]
+        var leases: [ChatOriginalFileLease] = []
+        for (index, item) in items.enumerated() {
+            let transfer = Task { try await item.0.acquireOriginal(item.1, purpose: .saving) }
+            await f.transport.waitForStart(index + 1)
+            await f.transport.complete(index + 1)
+            leases.append(try await transfer.value)
+        }
+        await f.service.removeVideoOriginals(roomID: "one", legacyPaths: [])
+        #expect(!leases[0].isValid)
+        #expect(leases.dropFirst().allSatisfy { $0.isValid })
+        #expect(!FileManager.default.fileExists(atPath: leases[0].fileURL.appendingPathExtension("expiry.json").path))
+        for lease in leases { await lease.release() }
+        #expect(!FileManager.default.fileExists(atPath: leases[0].fileURL.path))
+        let restarted = ChatOriginalFileStore(root: f.root)
+        for (index, item) in items.enumerated() {
+            let service = ChatOriginalFileService(accountID: index == 4 ? "B" : "A", store: restarted, transport: f.transport)
+            let cached = try await service.cachedOriginal(item.1)
+            #expect((cached != nil) == (index != 0))
+            await cached?.release()
+        }
+        await restarted.removeVideoOriginals(accountID: "A", roomID: "two", legacyPaths: [])
+        #expect(!FileManager.default.fileExists(atPath: leases[1].fileURL.path))
+        #expect(leases.dropFirst(2).allSatisfy { FileManager.default.fileExists(atPath: $0.fileURL.path) })
+    }
+
+    @Test func roomExitCancelsLateVideoTransferAndAllowsFreshDownload() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let video = ChatOriginalResource(path: "rooms/one/messages/m/attachments/v/display", isVideo: true)
+        let first = Task { try await f.service.acquireOriginal(video, purpose: .saving) }
+        await f.transport.waitForStart(1)
+        await f.service.removeVideoOriginals(roomID: "one", legacyPaths: [])
+        await expectCancellation(first)
+        let second = Task { try await f.service.acquireOriginal(video, purpose: .playback) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await second.value
+        await f.transport.complete(1)
+        try await eventually { await f.store.usage().activeTransfers == 0 }
+        #expect(lease.isValid)
+        #expect(FileManager.default.fileExists(atPath: lease.fileURL.path))
+        await lease.release()
+    }
+
+    @Test func legacyCleanupRequiresMatchingRoomAndOriginalPath() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = try ChatOriginalFileDisk(root: root)
+        let base = "rooms/one/messages/m/attachments/v/"
+        let paths = [base + "display", base + "thumbnail", "rooms/two/messages/m/attachments/v/display"]
+        var urls: [URL] = []
+        for path in paths {
+            let key = ChatOriginalFileKey(accountID: "A", resource: .init(path: path))
+            let temporary = disk.temporaryURL(ext: key.ext)
+            try Data([1]).write(to: temporary)
+            urls.append(try disk.commit(temporary, key: key, mediaExpiresAt: Date().addingTimeInterval(600)))
+        }
+        let store = ChatOriginalFileStore(root: root)
+        await store.removeVideoOriginals(accountID: "A", roomID: "one", legacyPaths: Set(paths))
+        #expect(!FileManager.default.fileExists(atPath: urls[0].path))
+        #expect(urls.dropFirst().allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     @Test func oneConsumerCancelsWhileOtherKeepsSharedTransferAndLease() async throws {
         let f = try Fixture()
         defer { f.clean() }
@@ -57,6 +129,22 @@ struct ChatOriginalFileStoreTests {
         await lease.release()
     }
 
+    @Test func accountSwitchAllowsFreshDownloadWhenReturningToSameAccount() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let saved = try await f.load()
+        await saved.release()
+        await f.store.clearAccountCache()
+        let same = f.makeService(account: "A")
+        #expect(try await same.cachedOriginal(f.resource) == nil)
+        let fresh = Task { try await same.acquireOriginal(f.resource, purpose: .viewing) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await fresh.value
+        #expect(lease.isValid)
+        await lease.release()
+    }
+
     @Test func logoutRejectsLateSuccessButReusesCompletedCacheForSameAccount() async throws {
         let f = try Fixture()
         defer { f.clean() }
@@ -97,6 +185,25 @@ struct ChatOriginalFileStoreTests {
         #expect(await f.store.usage().cachedBytes == 0)
         do { _ = try await f.service.acquireOriginal(newer, purpose: .viewing); Issue.record("삭제 원본 재요청 허용") }
         catch is CancellationError {} catch { Issue.record("예상하지 못한 오류: \(error)") }
+    }
+
+    @Test func serverRestoresOnlyConfirmedGenerationAfterHide() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let old = try await f.load()
+        await f.service.removeOriginal(path: f.resource.path)
+        let restored = ChatOriginalResource(path: f.resource.path, version: "restored", mediaExpiresAt: Date().addingTimeInterval(600))
+        await f.service.confirmVisible(restored)
+        #expect(!old.isValid)
+        await old.release()
+        do { _ = try await f.service.cachedOriginal(f.resource); Issue.record("이전 세대 허용") }
+        catch is CancellationError {}
+        let task = Task { try await f.service.acquireOriginal(restored, purpose: .viewing) }
+        await f.transport.waitForStart(2)
+        await f.transport.complete(2)
+        let lease = try await task.value
+        #expect(lease.isValid)
+        await lease.release()
     }
 
     @Test func pinnedFileSurvivesPressureAndOverflowFileDisappearsAfterLastLease() async throws {

@@ -9,6 +9,7 @@ struct ChatVideoPlaybackAsset: Equatable {
     var fileLease: ChatOriginalFileLease? = nil
     var resource: ChatVideoPlaybackResource? = nil
     var urlExpiresAt: Date? = nil
+    var readClient: (any ChatVideoChunkReading)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.storagePath == rhs.storagePath && lhs.sourcePath == rhs.sourcePath &&
@@ -19,6 +20,8 @@ struct ChatVideoPlaybackAsset: Equatable {
 @MainActor
 protocol ChatVideoPlaybackResolving {
     var invalidations: AnyPublisher<String?, Never> { get }
+    var roomExits: AnyPublisher<String, Never> { get }
+    func canPlayVideo(in roomID: String) -> Bool
     var isSessionValid: Bool { get }
     func invalidateSession()
     func acquireFileForSaving(_ asset: ChatVideoPlaybackAsset) async throws -> ChatOriginalFileLease
@@ -29,6 +32,8 @@ protocol ChatVideoPlaybackResolving {
 
 extension ChatVideoPlaybackResolving {
     var invalidations: AnyPublisher<String?, Never> { Empty().eraseToAnyPublisher() }
+    var roomExits: AnyPublisher<String, Never> { Empty().eraseToAnyPublisher() }
+    func canPlayVideo(in roomID: String) -> Bool { isSessionValid }
     var isSessionValid: Bool { true }
     func invalidateSession() {}
     func playbackAsset(for resource: ChatVideoPlaybackResource, forceRefresh: Bool = false) async throws -> ChatVideoPlaybackAsset {
@@ -49,8 +54,12 @@ extension ChatVideoDiskCaching { func remove(forKey key: String) async {} }
 protocol ChatStorageURLResolving {
     func url(for path: String) async throws -> URL
     func removeCachedURL(for path: String) async
+    func confirmVisible(_ resource: ChatOriginalResource) async
 }
-extension ChatStorageURLResolving { func removeCachedURL(for path: String) async {} }
+extension ChatStorageURLResolving {
+    func removeCachedURL(for path: String) async {}
+    func confirmVisible(_ resource: ChatOriginalResource) async {}
+}
 
 enum ChatMediaPreviewError: LocalizedError, Equatable {
     case emptyPath, missingSaveSource, photoPermissionDenied, saveFailed
@@ -69,19 +78,36 @@ enum ChatMediaPreviewError: LocalizedError, Equatable {
 final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatStorageURLResolving {
     private let repository: any ChatVideoPlaybackURLRepository
     private let originalFiles: any ChatOriginalFileLoading
+    private let readClient: (any ChatVideoChunkReading)?
     private let now: () -> Date
     private var urls: [ChatVideoPlaybackResource: ChatVideoPlaybackURL] = [:]
     private var flights: [ChatVideoPlaybackResource: (UUID, Task<ChatVideoPlaybackURL, Error>)] = [:]
     private var removedPaths = Set<String>()
     private var cacheTimer: Timer?
     private let invalidationSubject = PassthroughSubject<String?, Never>()
+    private let roomExitSubject = PassthroughSubject<String, Never>()
+    private let isParticipant: (String) -> Bool
     private(set) var isSessionValid = true
     var invalidations: AnyPublisher<String?, Never> { invalidationSubject.eraseToAnyPublisher() }
+    var roomExits: AnyPublisher<String, Never> { roomExitSubject.eraseToAnyPublisher() }
 
-    init(repository: any ChatVideoPlaybackURLRepository, originalFiles: any ChatOriginalFileLoading, now: @escaping () -> Date = Date.init) {
+    init(repository: any ChatVideoPlaybackURLRepository, originalFiles: any ChatOriginalFileLoading,
+         readClient: (any ChatVideoChunkReading)? = nil, now: @escaping () -> Date = Date.init,
+         isParticipant: @escaping (String) -> Bool = { _ in true }) {
         self.repository = repository
         self.originalFiles = originalFiles
+        self.readClient = readClient
+        self.isParticipant = isParticipant
         self.now = now
+    }
+
+    func canPlayVideo(in roomID: String) -> Bool { isSessionValid && isParticipant(roomID) }
+
+    func stopRoomVideos(roomID: String) {
+        urls = urls.filter { $0.key.roomID != roomID }
+        for key in Array(flights.keys) where key.roomID == roomID { flights.removeValue(forKey: key)?.1.cancel() }
+        roomExitSubject.send(roomID)
+        scheduleCacheExpiry()
     }
 
     func invalidateSession() {
@@ -101,11 +127,16 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
         scheduleCacheExpiry()
     }
 
+    func confirmVisible(_ resource: ChatOriginalResource) async {
+        guard !Task.isCancelled, isSessionValid, let expiry = resource.mediaExpiresAt, expiry > now() else { return }
+        removedPaths.remove(resource.path)
+    }
+
     func url(for path: String) async throws -> URL { throw ChatVideoPlaybackError.unavailable }
 
     private func validate(_ resource: ChatVideoPlaybackResource) throws {
         try Task.checkCancellation()
-        guard isSessionValid else { throw CancellationError() }
+        guard canPlayVideo(in: resource.roomID) else { throw CancellationError() }
         guard !removedPaths.contains(resource.path) else { throw ChatVideoPlaybackError.unavailable }
         guard resource.mediaExpiresAt > now() else {
             urls[resource] = nil
@@ -126,6 +157,12 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
             } catch { await lease.release(); throw error }
         }
         try validate(resource)
+        if let readClient {
+            // AVFoundation은 이 식별자에 대한 읽기를 앱의 resource loader로 전달한다.
+            let url = URL(string: "outpick-chat-video://media/\(UUID().uuidString)")!
+            return ChatVideoPlaybackAsset(url: url, storagePath: resource.path, sourcePath: resource.path,
+                                          resource: resource, readClient: readClient)
+        }
         urls = urls.filter { $0.value.urlExpiresAt > now() && $0.key.mediaExpiresAt > now() }
         let ticket: ChatVideoPlaybackURL
         if !forceRefresh, let cached = urls[resource] { ticket = cached }
@@ -140,6 +177,9 @@ final class DefaultChatVideoPlaybackResolver: ChatVideoPlaybackResolving, ChatSt
             catch {
                 if flights[resource]?.0 == flight.0 { flights[resource] = nil }
                 throw error
+            }
+            guard flights[resource]?.0 == flight.0 || urls[resource]?.url == ticket.url else {
+                throw CancellationError()
             }
             if flights[resource]?.0 == flight.0 { flights[resource] = nil }
             try validate(resource)

@@ -84,8 +84,10 @@ enum AppCompositionRoot {
         let checkNicknameAvailabilityUseCase = CheckNicknameAvailabilityUseCase(
             mutationRepository: profileMutationRepository
         )
+        let recentSearchStore = RoomRecentSearchStore()
         let socialAuthRepository = DefaultSocialAuthRepository.live(
-            transport: cloudFunctionsTransport
+            transport: cloudFunctionsTransport,
+            onPendingDeletion: recentSearchStore.recordConfirmedDeletion
         )
         let accountDeletionRepository = CloudFunctionsAccountDeletionRepository(
             transport: cloudFunctionsTransport
@@ -99,7 +101,8 @@ enum AppCompositionRoot {
             repository: accountDeletionRepository,
             reauthenticator: socialAuthRepository,
             receiptStore: accountDeletionReceiptStore,
-            localDataScrubber: accountDeletionLocalDataScrubber
+            localDataScrubber: accountDeletionLocalDataScrubber,
+            recentSearchStore: recentSearchStore
         )
         let cancelAccountDeletionUseCase = CancelAccountDeletionUseCase(
             repository: accountDeletionRepository,
@@ -129,7 +132,21 @@ enum AppCompositionRoot {
         )
         let realtimeSocketService = RealtimeSocketService(
             gapRecoveryLoader: FirebaseChatRealtimeGapRecoveryLoader(db: db),
-            userBlockVisibilityStore: userBlockVisibilityStore
+            userBlockVisibilityStore: userBlockVisibilityStore,
+            onSessionReplaced: { uid, operationID in
+                await LoginManager.shared.handleDeviceReplacement(uid: uid, operationID: operationID)
+            },
+            onSessionVerificationNeeded: { uid in
+                await LoginManager.shared.recheckDeviceSession(uid: uid) == .active
+            },
+            canSendForSession: { uid in
+                guard DeviceSessionClient.isEnabled else { return true }
+                let login = LoginManager.shared
+                return login.authenticatedUser?.identityKey == uid && login.activeSessionVersion != nil
+            },
+            onSessionConnected: { uid in
+                AppCoordinator.activeCoordinator?.resumeInterruptedUploads(uid: uid)
+            }
         )
         BannerManager.shared.configure(
             realtimeSocketService: realtimeSocketService,
@@ -167,6 +184,7 @@ enum AppCompositionRoot {
             currentUserSessionStore: currentUserSessionStore,
             currentUserStylePreferenceStore: currentUserStylePreferenceStore,
             currentUserProvider: currentUserProvider,
+            recentSearchStore: recentSearchStore,
             realtimeSocketService: realtimeSocketService,
             avatarImageManager: avatarImageManager,
             appSessionRuntime: appSessionRuntime,

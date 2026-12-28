@@ -1,7 +1,3 @@
-import FirebaseAuth
-import GoogleSignIn
-import KakaoSDKCommon
-import KakaoSDKUser
 import UIKit
 
 final class MyPageViewController: UIViewController {
@@ -36,7 +32,6 @@ final class MyPageViewController: UIViewController {
     )
     private let activityIndicator = UIActivityIndicatorView(style: .medium)
     private let errorLabel = UILabel()
-    private var didRouteToLogin = false
 
     init(
         viewModel: MyPageViewModel,
@@ -229,7 +224,13 @@ final class MyPageViewController: UIViewController {
     }
 
     private func makeSettingsMenu() -> UIMenu {
-        UIMenu(children: [
+        var actions: [UIMenuElement] = []
+        if let manage = viewModel.onManageDevices {
+            actions.append(UIAction(title: "로그인한 기기", image: UIImage(systemName: "iphone")) { _ in
+                manage()
+            })
+        }
+        actions.append(contentsOf: [
             UIAction(
                 title: "로그아웃",
                 image: UIImage(systemName: "rectangle.portrait.and.arrow.right")
@@ -244,21 +245,10 @@ final class MyPageViewController: UIViewController {
                 self?.viewModel.deleteAccountTapped()
             }
         ])
+        return UIMenu(children: actions)
     }
 
     private func logOut() {
-        LoginManager.shared.logout()
-        try? Auth.auth().signOut()
-        GIDSignIn.sharedInstance.signOut()
-        UserApi.shared.logout { [weak self] _ in
-            Task { @MainActor in self?.routeToLoginOnce() }
-        }
-    }
-
-    @MainActor
-    private func routeToLoginOnce() {
-        guard didRouteToLogin == false else { return }
-        didRouteToLogin = true
-        AppCoordinator.activeCoordinator?.routeToLoginAfterLogout()
+        AppCoordinator.activeCoordinator?.requestLogout()
     }
 }

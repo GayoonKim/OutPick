@@ -28,10 +28,10 @@ final class CancelAccountDeletionUseCase {
         presenter: UIViewController
     ) async throws -> AccountDeletionCancelOutcome {
         let authenticatedUser: AuthenticatedUser
-        if let expectedUser {
-            guard expectedUser.provider == provider else {
-                throw AccountDeletionClientError.providerMismatch
-            }
+        if let expectedUser, expectedUser.provider != provider {
+            throw AccountDeletionClientError.providerMismatch
+        }
+        if let expectedUser, reauthenticator.deviceSessions == nil {
             try await reauthenticator.reauthenticateForAccountDeletion(
                 expectedUser: expectedUser,
                 presenter: presenter
@@ -42,9 +42,13 @@ final class CancelAccountDeletionUseCase {
                 provider: provider,
                 presenter: presenter
             )
+            if let expectedUser, expectedUser.identityKey != authenticatedUser.identityKey {
+                throw AccountDeletionClientError.identityMismatch
+            }
         }
 
         let cancellation = try await repository.cancelDeletion()
+        try await reauthenticator.deviceSessions?.confirm()
         let receiptRemoved: Bool
         do {
             try receiptStore.delete()

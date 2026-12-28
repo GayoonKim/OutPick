@@ -24,7 +24,7 @@ final class FirebaseChatRealtimeGapRecoveryLoader: ChatRealtimeGapRecoveryLoadin
                 .whereField("seq", isGreaterThan: afterSeq)
                 .order(by: "seq", descending: false)
                 .limit(to: limit)
-                .getDocuments()
+                .getDocuments(source: .server)
         } catch {
             let nsError = error as NSError
             if nsError.domain == FirestoreErrorDomain {

@@ -47,11 +47,7 @@ final class AccountDeletionLocalDataScrubber: AccountDeletionLocalDataScrubbing 
             databaseError = error
         }
 
-        [
-            "recentSearches",
-            "isRecentSearchEnabled",
-            "profileAvatarCleanup.pendingPaths"
-        ].forEach(defaults.removeObject(forKey:))
+        defaults.removeObject(forKey: "profileAvatarCleanup.pendingPaths")
         UserDefaultsUserBlockSnapshotStore(defaults: defaults).removeAllSnapshots()
 
         await ImageCachePipeline.removeAllRegisteredCaches()

@@ -104,11 +104,11 @@ struct ChatRoomMediaIndexEntry: Hashable {
         Self.resourcePath(bucket: bucketOriginal, path: originalURL)
     }
 
-    static func entries(from message: ChatMessage) -> [ChatRoomMediaIndexEntry] {
+    static func entries(from message: ChatMessage, fallbackSentAt: Date? = nil) -> [ChatRoomMediaIndexEntry] {
         let mediaAttachments = message.attachments
             .filter { $0.type == .image || $0.type == .video }
             .sorted { $0.index < $1.index }
-        guard !mediaAttachments.isEmpty, let sentAt = message.sentAt else { return [] }
+        guard !mediaAttachments.isEmpty, let sentAt = message.sentAt ?? fallbackSentAt else { return [] }
 
         return mediaAttachments
             .map { attachment in

@@ -10,6 +10,11 @@ final class ChatMessageCacheSession: @unchecked Sendable {
 
     init(validation: @escaping @Sendable () -> Bool = { true }) { parentValidation = validation }
 
+    var isActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active
+    }
+
     func isValid(roomID: String) -> Bool {
         guard parentValidation() else { return false }
         lock.lock(); defer { lock.unlock() }

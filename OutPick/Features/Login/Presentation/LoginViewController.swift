@@ -11,6 +11,7 @@ import UIKit
 final class LoginViewController: UIViewController {
 
     private let viewModel: LoginViewModel
+    private let sessionExitNotice: String?
 
     private let logoStack = UIStackView()
     private let logoIconContainer = UIView()
@@ -22,8 +23,9 @@ final class LoginViewController: UIViewController {
     private var pendingErrorMessage: String?
     private var didAnimateLogo = false
 
-    init(viewModel: LoginViewModel) {
+    init(viewModel: LoginViewModel, sessionExitNotice: String? = nil) {
         self.viewModel = viewModel
+        self.sessionExitNotice = sessionExitNotice
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -68,7 +70,10 @@ final class LoginViewController: UIViewController {
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontForContentSizeCategory = true
 
-        promptLabel.text = "로그인 방식을 선택해 주세요"
+        promptLabel.text = sessionExitNotice ?? "로그인 방식을 선택해 주세요"
+        if sessionExitNotice != nil {
+            promptLabel.accessibilityIdentifier = "login.session-exit-notice"
+        }
         promptLabel.font = .preferredFont(forTextStyle: .subheadline)
         promptLabel.textColor = OutPickTheme.ColorToken.textSecondary
         promptLabel.textAlignment = .center

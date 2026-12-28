@@ -7,7 +7,6 @@
 
 import UIKit
 import Combine
-import FirebaseFirestore
 
 class RoomSearchViewController: UIViewController {
     private let viewModel: RoomSearchViewModel
@@ -110,21 +109,8 @@ class RoomSearchViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
     }
     
-    convenience init() {
-        let db = Firestore.firestore()
-        let roomRepository = FirebaseChatRoomRepository(db: db)
-        let useCase = RoomSearchUseCase(roomRepository: roomRepository)
-        let viewModel = RoomSearchViewModel(useCase: useCase)
-        self.init(viewModel: viewModel)
-    }
-
     required init?(coder: NSCoder) {
-        let db = Firestore.firestore()
-        let roomRepository = FirebaseChatRoomRepository(db: db)
-        let useCase = RoomSearchUseCase(roomRepository: roomRepository)
-        self.viewModel = RoomSearchViewModel(useCase: useCase)
-        self.roomImageManager = RoomImageService.shared
-        super.init(coder: coder)
+        return nil
     }
 
     override func viewDidLoad() {

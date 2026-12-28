@@ -16,6 +16,7 @@ struct ImageViewerPage {
     let shouldAlwaysResolveThumbnail: Bool
     let isAnimated: Bool
     let attachmentPosition: Int?
+    let attachmentID: String?
     let generationThumb: String?
     let generationOriginal: String?
     let mediaExpiresAt: Date?
@@ -28,6 +29,7 @@ struct ImageViewerPage {
         shouldAlwaysResolveThumbnail: Bool = false,
         isAnimated: Bool = false,
         attachmentPosition: Int? = nil,
+        attachmentID: String? = nil,
         generationThumb: String? = nil,
         generationOriginal: String? = nil,
         mediaExpiresAt: Date? = nil
@@ -39,6 +41,7 @@ struct ImageViewerPage {
         self.shouldAlwaysResolveThumbnail = shouldAlwaysResolveThumbnail
         self.isAnimated = isAnimated
         self.attachmentPosition = attachmentPosition
+        self.attachmentID = attachmentID
         self.generationThumb = generationThumb
         self.generationOriginal = generationOriginal
         self.mediaExpiresAt = mediaExpiresAt
@@ -47,7 +50,7 @@ struct ImageViewerPage {
 
 // MARK: - SimpleImageViewerVC
 // Image viewer with paging, initial offset, and progressive loading support.
-class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate, ChatRoomMediaAccessControlling {
     typealias ProgressivePage = ImageViewerPage
     typealias CachedImageProvider = (String) async -> UIImage?
     typealias LoadImageProvider = (String, Int) async -> UIImage?
@@ -85,6 +88,7 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
     private var isChromeVisible = true
     private var isSaving = false
     private var viewerClosed = false
+    private var roomMediaAccess = true
     private var requestIDs: [Int: UUID] = [:]
     private var loadedPages: Set<Int> = []
     private var failedPages: Set<Int> = []
@@ -282,7 +286,7 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard scrollView === self.scrollView, pageCount > 0 else { return }
+        guard roomMediaAccess, scrollView === self.scrollView, pageCount > 0 else { return }
         let page = Int(round(scrollView.contentOffset.x / max(1, scrollView.bounds.width)))
         let clamped = min(max(0, page), pageCount - 1)
         markPageExpiredIfNeeded(clamped)
@@ -415,11 +419,55 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
 
     private func renderChrome(index: Int? = nil) {
         let pageIndex = index ?? currentIndex()
-        chrome?.render(index: pageIndex, count: pageCount, saving: isSaving, canSave: !isPageExpired(pageIndex))
+        chrome?.render(index: pageIndex, count: pageCount, saving: isSaving, canSave: roomMediaAccess && !isPageExpired(pageIndex))
+    }
+
+    func setRoomMediaAccess(_ allowed: Bool) {
+        guard roomMediaAccess != allowed, !viewerClosed else { return }
+        roomMediaAccess = allowed
+        scrollView.isScrollEnabled = allowed
+        statusButton.isEnabled = allowed
+        if allowed {
+            scheduleProgressiveLoads(around: currentIndex())
+        } else {
+            cancelAllPageLoadTasks()
+            saveTask?.cancel()
+            spinner.stopAnimating()
+        }
+        renderChrome()
+    }
+
+    func reconcileVisiblePages(_ message: ChatMessage) {
+        for index in pages.indices {
+            let page = pages[index]
+            guard let expiry = message.mediaExpiresAt, expiry > Date(),
+                  let attachment = message.displayableImageAttachments.first(where: {
+                      if let id = page.attachmentID { return $0.attachmentID == id }
+                      return $0.originalResourcePath == page.originalPath
+                  }) else {
+                clearPage(index, notice: "이 사진은 더 이상 볼 수 없어요.")
+                continue
+            }
+            if !expiredPages.contains(index), attachment.originalResourcePath == page.originalPath,
+               attachment.generationOriginal == page.generationOriginal, attachment.generationThumb == page.generationThumb,
+               expiry == page.mediaExpiresAt { continue }
+            clearPage(index, notice: "이 사진은 더 이상 볼 수 없어요.")
+            pages[index] = ProgressivePage(thumbnailPath: attachment.thumbResourcePath, originalPath: attachment.originalResourcePath,
+                isAnimated: attachment.isAnimatedGIF, attachmentPosition: page.attachmentPosition, attachmentID: attachment.attachmentID,
+                generationThumb: attachment.generationThumb, generationOriginal: attachment.generationOriginal, mediaExpiresAt: expiry)
+            expiredPages.remove(index)
+            if index < imageViews.count {
+                imageViews[index].contentMode = .scaleAspectFit
+                imageViews[index].image = nil
+            }
+            if index < expiryLabels.count { expiryLabels[index].isHidden = true }
+        }
+        if expiredPages.contains(currentIndex()) { closeViewer() }
+        else { schedulePageExpiryTimer() }
     }
 
     @objc private func saveTapped() {
-        guard !isSaving, !viewerClosed, pages.indices.contains(currentIndex()), !isPageExpired(currentIndex()) else { return }
+        guard roomMediaAccess, !isSaving, !viewerClosed, pages.indices.contains(currentIndex()), !isPageExpired(currentIndex()) else { return }
         let index = currentIndex()
         let page = pages[index]
         let displayed = currentImage(at: index)
@@ -558,6 +606,7 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
     }
 
     @objc private func retryCurrentPage() {
+        guard roomMediaAccess else { return }
         let index = currentIndex()
         guard pages.indices.contains(index), !isPageExpired(index) else { return }
         cancelPageLoadTask(for: index)
@@ -594,7 +643,7 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
     }
 
     private func scheduleProgressiveLoads(around index: Int) {
-        guard !pages.isEmpty else { return }
+        guard roomMediaAccess, !pages.isEmpty else { return }
         let current = max(0, min(index, pages.count - 1))
         if originalFiles != nil {
             let wanted = ImageViewerOriginalPolicy.indices(pages: pages, current: current)
@@ -918,7 +967,12 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
     }
 
     private func markPageExpiredIfNeeded(_ index: Int) {
-        guard pages.indices.contains(index), isPageExpired(index), expiredPages.insert(index).inserted else { return }
+        guard pages.indices.contains(index), isPageExpired(index) else { return }
+        clearPage(index, notice: "미디어 저장 기간이 만료되었어요.")
+    }
+
+    private func clearPage(_ index: Int, notice: String) {
+        guard expiredPages.insert(index).inserted else { return }
         cancelPageLoadTask(for: index)
         pages[index].initialImage = nil
         pages[index].thumbnailImage = nil
@@ -936,7 +990,7 @@ class SimpleImageViewerVC: UIViewController, UIScrollViewDelegate, UIGestureReco
             pageZoomScrolls[index].setZoomScale(1, animated: false)
         }
         if index < expiryLabels.count {
-            expiryLabels[index].text = "미디어 저장 기간이 만료되었어요."
+            expiryLabels[index].text = notice
             expiryLabels[index].isHidden = false
         }
         spinner.stopAnimating()

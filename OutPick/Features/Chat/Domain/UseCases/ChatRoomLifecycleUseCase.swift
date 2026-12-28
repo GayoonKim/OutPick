@@ -8,6 +8,8 @@
 import Foundation
 
 protocol ChatRoomLifecycleUseCaseProtocol {
+    var isSessionActive: Bool { get }
+    @MainActor func restoreConfirmedMembership(roomID: String)
     @MainActor
     func handleRoomSaved(roomID: String)
 
@@ -32,6 +34,9 @@ protocol ChatRoomLifecycleUseCaseProtocol {
 }
 
 extension ChatRoomLifecycleUseCaseProtocol {
+    var isSessionActive: Bool { true }
+    @MainActor func restoreConfirmedMembership(roomID: String) {}
+
     func updateReadFrontier(
         roomID: String,
         userUID: String,
@@ -51,6 +56,8 @@ protocol ChatRoomMembershipRealtimeManaging {
 }
 
 final class ChatRoomLifecycleUseCase: ChatRoomLifecycleUseCaseProtocol {
+    private let cacheSession: ChatMessageCacheSession?
+    var isSessionActive: Bool { cacheSession?.isActive != false }
     private let chatRoomRepository: FirebaseChatRoomRepositoryProtocol
     private let userProfileRepository: UserProfileRepositoryProtocol
     private let joinedRoomsStore: JoinedRoomsSessionStoring
@@ -64,8 +71,10 @@ final class ChatRoomLifecycleUseCase: ChatRoomLifecycleUseCaseProtocol {
         joinedRoomsStore: JoinedRoomsSessionStoring,
         joinedRoomsRuntime: JoinedRoomsSessionRuntimeHandling,
         announcementRepository: FirebaseAnnouncementRepositoryProtocol = FirebaseRepositoryProvider.shared.announcementRepository,
-        realtimeService: ChatRoomMembershipRealtimeManaging = RealtimeSocketService.shared
+        realtimeService: ChatRoomMembershipRealtimeManaging = RealtimeSocketService.shared,
+        cacheSession: ChatMessageCacheSession? = nil
     ) {
+        self.cacheSession = cacheSession
         self.chatRoomRepository = chatRoomRepository
         self.userProfileRepository = userProfileRepository
         self.joinedRoomsStore = joinedRoomsStore
@@ -76,7 +85,7 @@ final class ChatRoomLifecycleUseCase: ChatRoomLifecycleUseCaseProtocol {
 
     @MainActor
     func handleRoomSaved(roomID: String) {
-        guard !roomID.isEmpty else { return }
+        guard !roomID.isEmpty, isSessionActive else { return }
         activateJoinedRoomRealtime(roomID: roomID)
         Task {
             await realtimeService.createRoom(roomID)
@@ -86,7 +95,15 @@ final class ChatRoomLifecycleUseCase: ChatRoomLifecycleUseCaseProtocol {
     @MainActor
     func joinRoom(roomID: String) async throws -> ChatRoom {
         guard !roomID.isEmpty else { throw FirebaseError.FailedToFetchRoom }
+        guard isSessionActive else { throw CancellationError() }
+        try await joinedRoomsStore.waitForRoomExitCleanup(roomID)
+        guard isSessionActive else { throw CancellationError() }
+        let revision = joinedRoomsStore.membershipRevision(for: roomID)
         let updatedRoom = try await chatRoomRepository.addRoomParticipantReturningRoom(roomID: roomID)
+        // 다른 화면의 미참여 확인이 먼저 끝났다면 현재 방 권한을 다시 조회한다.
+        guard isSessionActive, revision == joinedRoomsStore.membershipRevision(for: roomID) else {
+            throw CancellationError()
+        }
         chatRoomRepository.applyLocalRoomUpdate(updatedRoom)
         activateJoinedRoomRealtime(roomID: roomID)
 
@@ -126,6 +143,12 @@ final class ChatRoomLifecycleUseCase: ChatRoomLifecycleUseCaseProtocol {
     @MainActor
     func clearActiveAnnouncement(roomID: String) async throws {
         try await announcementRepository.clearActiveAnnouncement(roomID: roomID)
+    }
+
+    @MainActor
+    func restoreConfirmedMembership(roomID: String) {
+        guard isSessionActive else { return }
+        activateJoinedRoomRealtime(roomID: roomID)
     }
 
     @MainActor

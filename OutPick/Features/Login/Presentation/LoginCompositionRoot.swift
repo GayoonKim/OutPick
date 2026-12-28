@@ -22,10 +22,11 @@ enum LoginCompositionRoot {
     @MainActor
     static func makeLoginViewController(
         authRepository: SocialAuthRepositoryProtocol,
+        sessionExitNotice: String? = nil,
         onLoginSuccess: @escaping (AuthenticatedUser) -> Void
     ) -> LoginViewController {
         let vm = makeViewModel(authRepository: authRepository)
         vm.onLoginSuccess = onLoginSuccess
-        return LoginViewController(viewModel: vm)
+        return LoginViewController(viewModel: vm, sessionExitNotice: sessionExitNotice)
     }
 }

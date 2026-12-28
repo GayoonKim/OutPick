@@ -115,6 +115,58 @@ struct ChatOutgoingOutboxUseCaseTests {
         #expect(await persistence.record(messageID: "text-3") != nil)
     }
 
+    @MainActor
+    @Test func confirmedNonmemberClearsWaitingMediaBeforeRejoin() async throws {
+        let database = try TemporaryAppDatabase.make()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = ChatLocalSession(accountID: "account", version: 41)
+        try await GRDBChatOutgoingOutboxStore(database: database, pendingRoot: root).activate(session)
+        let persistence = ChatPersistenceProvider(database: database, session: session)
+        let selections = ChatMediaSelectionRepository(persistence: persistence.outboxStore, root: root)
+        let useCase = ChatOutgoingOutboxUseCase(
+            outboxPersistence: persistence.outboxStore, messagePersistence: persistence.messageStore,
+            imageStorageRepository: FirebaseImageStorageRepositoryFake(),
+            videoStorageRepository: FirebaseVideoStorageRepositoryFake(),
+            mediaSelections: selections, outboxRootProvider: { root }
+        )
+        for (id, room, kind) in [("image", "room-1", ChatOutgoingOutboxKind.images),
+                                 ("video", "room-1", .video), ("other", "room-2", .images)] {
+            try await persistence.outboxStore.saveOutgoingOutboxRecord(.init(
+                messageID: id, roomID: room, kind: kind, stage: .waitingForTurn,
+                createdAt: Date(), updatedAt: Date(), localPayloadJSON: "{}", uploadedPayloadJSON: nil, lastError: nil
+            ))
+        }
+        let source = try await selections.directory("selection")
+        try await selections.save(.init(selectionID: "selection", roomID: "room-1", senderUID: "account",
+            createdAt: Date(), selectionSources: [.init(index: 0, path: source.path, isVideo: false)]))
+        let rooms = JoinedRoomsSessionStore()
+        let (delay, release) = AsyncStream<Void>.makeStream()
+        rooms.onConfirmedRoomExit = { roomID in
+            Task {
+                for await _ in delay {}
+                return await useCase.cancelPendingMessages(roomID: roomID)
+            }
+        }
+        // 앱 재시작 후 미참여를 확인한 경우 가입 목록에는 처음부터 방이 없다.
+        rooms.confirmNonmember("room-1")
+        rooms.add("room-1")
+        let restored = Task {
+            try await rooms.waitForRoomExitCleanup("room-1")
+            return await useCase.pendingMediaRecords(roomID: "room-1")
+        }
+        #expect(!rooms.canPlayVideo(in: "room-1"))
+        release.finish()
+        #expect(try await restored.value.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: source.path))
+        #expect(try await persistence.outboxStore.fetchOutgoingOutboxRecords(roomID: "room-1").isEmpty)
+        let other = try #require(try await persistence.outboxStore.fetchOutgoingOutboxRecord(messageID: "other"))
+        #expect(other.canResumeWaitingUpload(sessionVersion: session.version))
+        await useCase.stageImageMessage(makeMessage(id: "fresh"), pairs: [try makeProcessedImage()])
+        let fresh = try #require(try await persistence.outboxStore.fetchOutgoingOutboxRecord(messageID: "fresh"))
+        #expect(fresh.canResumeWaitingUpload(sessionVersion: session.version))
+    }
+
     @Test func cancelPendingMessagesDeletesOnlyTargetRoomOutboxAndFailedMessages() async {
         let persistence = ChatOutgoingOutboxPersistenceFake()
         let useCase = makeUseCase(persistence: persistence)
@@ -251,6 +303,33 @@ struct ChatOutgoingOutboxUseCaseTests {
         #expect(pairs.count == 1)
     }
 
+    @Test func reservationAttemptRestoresByOriginalIdentityButFailureRequiresManualRetry() async throws {
+        let persistence = ChatOutgoingOutboxPersistenceFake()
+        let useCase = makeUseCase(persistence: persistence)
+        let message = makeMessage(id: "interrupted")
+        await useCase.stageImageMessage(message, pairs: [try makeProcessedImage()])
+        let waiting = try #require(await persistence.record(messageID: message.ID))
+        #expect(waiting.stage == .waitingForTurn)
+        await persistence.failNextSave()
+        await #expect(throws: TestError.self) {
+            try await useCase.markMediaAttempt(messageID: message.ID, clientMutationID: "mutation", kind: "images")
+        }
+        #expect(await persistence.record(messageID: message.ID) == waiting)
+        await persistence.failNextSave()
+        #expect(await useCase.markFailed(message: message, error: TestError.unimplemented) == false)
+        #expect(await persistence.record(messageID: message.ID) == waiting)
+        try await useCase.markMediaAttempt(messageID: message.ID, clientMutationID: "mutation", kind: "images")
+        let restored = try #require(await persistence.record(messageID: message.ID))
+        #expect(restored.stage == .needsUpload)
+        #expect(!restored.requiresManualMediaRetryAfterRestore)
+        let session = try #require(await useCase.mediaSessionPayload(messageID: message.ID))
+        #expect(session.uploadID == message.ID)
+        #expect(session.clientMutationID == "mutation")
+        await useCase.markMediaRestoreRequiresManualRetry(messageID: message.ID)
+        let failed = try #require(await persistence.record(messageID: message.ID))
+        #expect(failed.requiresManualMediaRetryAfterRestore)
+    }
+
     private func makeUseCase(
         persistence: ChatOutgoingOutboxPersistenceFake,
         now: Date = Date(timeIntervalSince1970: 123),
@@ -343,6 +422,11 @@ struct ChatOutgoingOutboxUseCaseTests {
 }
 
 private actor ChatOutgoingOutboxPersistenceFake: ChatOutgoingOutboxPersisting, ChatFailedOutgoingMessagePersisting {
+    private var shouldFailNextSave = false
+
+    func failNextSave() {
+        shouldFailNextSave = true
+    }
     private var records: [String: ChatOutgoingOutboxRecord] = [:]
     private var messages: [String: ChatMessage] = [:]
 
@@ -361,6 +445,10 @@ private actor ChatOutgoingOutboxPersistenceFake: ChatOutgoingOutboxPersisting, C
     }
 
     func saveOutgoingOutboxRecord(_ record: ChatOutgoingOutboxRecord) async throws {
+        if shouldFailNextSave {
+            shouldFailNextSave = false
+            throw TestError.unimplemented
+        }
         records[record.messageID] = record
     }
 

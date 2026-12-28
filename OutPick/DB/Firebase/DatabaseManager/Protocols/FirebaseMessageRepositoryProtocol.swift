@@ -11,6 +11,7 @@ import Foundation
 protocol FirebaseMessageRepositoryProtocol: ChatSearchCandidateReading {
     func fetchMessageRange(roomID: String, range: ChatMessageSequenceRange) async throws -> [ChatMessage]
     func fetchConfirmedMessage(roomID: String, messageID: String) async throws -> ChatMessage?
+    func fetchConfirmedMediaMessages(roomID: String, messageIDs: [String]) async throws -> [String: ChatMessage]
     func fetchMessageDeletionRevision(roomID: String) async throws -> Int64
     func fetchDeletionDeltas(roomID: String, afterRevision: Int64, limit: Int) async throws -> [ChatDeletionDelta]
     func fetchDeletionDeltas(roomID: String, messageIDs: [String]) async throws -> [ChatDeletionDelta]
@@ -49,6 +50,12 @@ extension FirebaseMessageRepositoryProtocol {
     }
     func fetchConfirmedMessage(roomID: String, messageID: String) async throws -> ChatMessage? {
         throw ChatMediaUploadError.invalidUploadContract
+    }
+
+    func fetchConfirmedMediaMessages(roomID: String, messageIDs: [String]) async throws -> [String: ChatMessage] {
+        var result: [String: ChatMessage] = [:]
+        for id in messageIDs { result[id] = try await fetchConfirmedMessage(roomID: roomID, messageID: id) }
+        return result
     }
 
     func fetchMessageDeletionRevision(roomID: String) async throws -> Int64 {

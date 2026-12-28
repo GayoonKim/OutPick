@@ -12,17 +12,20 @@ final class RequestAccountDeletionUseCase {
     private let reauthenticator: AccountDeletionReauthenticating
     private let receiptStore: AccountDeletionReceiptStoring
     private let localDataScrubber: AccountDeletionLocalDataScrubbing
+    private let recentSearchStore: RoomRecentSearchStore
 
     init(
         repository: AccountDeletionRepositoryProtocol,
         reauthenticator: AccountDeletionReauthenticating,
         receiptStore: AccountDeletionReceiptStoring,
-        localDataScrubber: AccountDeletionLocalDataScrubbing
+        localDataScrubber: AccountDeletionLocalDataScrubbing,
+        recentSearchStore: RoomRecentSearchStore
     ) {
         self.repository = repository
         self.reauthenticator = reauthenticator
         self.receiptStore = receiptStore
         self.localDataScrubber = localDataScrubber
+        self.recentSearchStore = recentSearchStore
     }
 
     func execute(
@@ -35,6 +38,7 @@ final class RequestAccountDeletionUseCase {
         )
         let intent = try await repository.prepareDeletion()
         let payload = try await repository.requestDeletion(intent: intent)
+        recentSearchStore.recordConfirmedDeletion(accountID: expectedUser.identityKey)
         let receipt = AccountDeletionReceipt(
             requestID: payload.requestID,
             receiptToken: payload.receiptToken,

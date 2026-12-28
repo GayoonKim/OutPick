@@ -1,6 +1,7 @@
 import UIKit
 
 protocol AccountDeletionReauthenticating {
+    var deviceSessions: DeviceSessionClient? { get }
     @MainActor
     func reauthenticateForAccountDeletion(
         expectedUser: AuthenticatedUser,
@@ -12,4 +13,8 @@ protocol AccountDeletionReauthenticating {
         provider: AuthProvider,
         presenter: UIViewController
     ) async throws -> AuthenticatedUser
+}
+
+extension AccountDeletionReauthenticating {
+    var deviceSessions: DeviceSessionClient? { nil }
 }

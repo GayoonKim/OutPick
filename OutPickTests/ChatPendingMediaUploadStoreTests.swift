@@ -65,6 +65,34 @@ struct ChatPendingMediaUploadStoreTests {
         secondTask.cancel()
     }
 
+    @Test func interruptedUploadReturnsTurnBeforeSameIdentityResumes() async throws {
+        let store = ChatPendingMediaUploadStore()
+        let queue = ChatMediaUploadTurnQueue()
+        let id = "same-session"
+        _ = store.stageImageUpload(room: makeRoom(id: "room-1"), roomID: "room-1",
+                                   messageID: id, pairs: [try makeProcessedImage()])
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let upload = Task {
+            do {
+                try await queue.acquire(lane: .images, uploadID: id)
+                signal.yield()
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            } catch {}
+            await queue.release(lane: .images, uploadID: id)
+        }
+        #expect(store.startImageUploadTask(upload, for: id))
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        signal.finish()
+        let interrupted = store.cancelAllTasks()
+        store.removeAll()
+        #expect(interrupted.count == 1)
+        for task in interrupted { await task.value }
+        try await queue.acquire(lane: .images, uploadID: id)
+        #expect(await queue.snapshot(lane: .images).activeUploadIDs == [id])
+        await queue.release(lane: .images, uploadID: id)
+    }
+
     @Test func completeImageUploadRemovesStateAndPayload() throws {
         let store = ChatPendingMediaUploadStore()
         let pair = try makeProcessedImage()

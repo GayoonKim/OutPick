@@ -9,6 +9,7 @@ actor ChatOriginalFileStore {
         let bytes: Int
         let persistent: Bool
         let mediaExpiresAt: Date
+        let videoRoomHash: String?
         let validity = ChatOriginalValidity()
         var pins = 0
         var accessed: Date
@@ -23,6 +24,7 @@ actor ChatOriginalFileStore {
     }
     private struct Flight {
         let key: ChatOriginalFileKey
+        let videoRoomHash: String?
         let context: ImageWorkContext
         let task: Task<Void, Never>
         var consumers: [UUID: Consumer]
@@ -45,6 +47,7 @@ actor ChatOriginalFileStore {
     private var flights: [UUID: Flight] = [:]
     private var pending: [ChatOriginalFileKey: UUID] = [:]
     private var removedResources: Set<String> = []
+    private var confirmedVersions: [String: String] = [:]
 
     init(root: URL? = nil, capacity: Int = 512 * 1024 * 1024,
          resources: ImagePipelineResources = .shared, legacyRoots: [URL]? = nil,
@@ -57,8 +60,9 @@ actor ChatOriginalFileStore {
         self.now = now
         self.legacyRoots = legacyRoots ?? (root == nil ? ["ChatImageCache", "ChatOriginalFiles/v1", "Videos"].map { base.appendingPathComponent($0) } : [])
         let currentTime = now()
-        for (key, url, bytes, accessed, mediaExpiresAt) in disk?.inventory() ?? [] where mediaExpiresAt > currentTime {
-            entries[key] = Entry(url: url, bytes: bytes, persistent: true, mediaExpiresAt: mediaExpiresAt, accessed: accessed, permit: nil)
+        for (key, url, bytes, accessed, mediaExpiresAt, videoRoomHash) in disk?.inventory() ?? [] where mediaExpiresAt > currentTime {
+            entries[key] = Entry(url: url, bytes: bytes, persistent: true, mediaExpiresAt: mediaExpiresAt,
+                                 videoRoomHash: videoRoomHash, accessed: accessed, permit: nil)
         }
     }
 
@@ -139,7 +143,8 @@ actor ChatOriginalFileStore {
                         self.fail(id, error: error)
                     }
                 }
-                flights[id] = Flight(key: key, context: context, task: task, consumers: [consumerID: consumer])
+                flights[id] = Flight(key: key, videoRoomHash: resource.videoRoomHash,
+                                     context: context, task: task, consumers: [consumerID: consumer])
                 pending[key] = id
             }
             guard !Task.isCancelled, value.isValid else {
@@ -164,10 +169,51 @@ actor ChatOriginalFileStore {
         invalidate { $0.account == key.account && $0.resource == key.resource }
     }
 
+    func removeVideoOriginals(accountID: String, roomID: String, legacyPaths: Set<String>) {
+        let roomHash = roomID.sha256()
+        let legacyHashes = Set(legacyPaths.compactMap { path -> String? in
+            guard let request = try? ChatMediaURLRequest(path: path),
+                  request.roomID == roomID, request.variant == "original" else { return nil }
+            return path.sha256()
+        })
+        removeVideos(accountID: accountID) { key, hash in
+            hash == roomHash || (hash == nil && legacyHashes.contains(key.resource))
+        }
+    }
+
+    private func removeVideos(accountID: String, matching: (ChatOriginalFileKey, String?) -> Bool) {
+        let account = accountID.sha256()
+        var keys = Set(entries.compactMap { key, entry in
+            key.account == account && matching(key, entry.videoRoomHash) ? key : nil
+        })
+        for flight in flights.values where flight.key.account == account && matching(flight.key, flight.videoRoomHash) {
+            keys.insert(flight.key)
+        }
+        for key in keys {
+            if let entry = entries[key], entry.persistent { disk?.removeIndex(for: entry.url) }
+        }
+        invalidate { keys.contains($0) }
+    }
+
+    func confirmVisible(_ resource: ChatOriginalResource, accountID: String, session: ChatOriginalSession) {
+        guard !Task.isCancelled, session.validity.isValid, session.storeGeneration == generation.value,
+              let expiry = resource.mediaExpiresAt, expiry > now(), !resource.version.isEmpty else { return }
+        let key = ChatOriginalFileKey(accountID: accountID, resource: resource)
+        let id = resourceID(key)
+        removedResources.remove(id)
+        confirmedVersions[id] = key.version
+        invalidate { $0.account == key.account && $0.resource == key.resource && $0.version != key.version }
+    }
+
     func removeAll() {
-        generation.advance()
         for flight in flights.values { removedResources.insert(resourceID(flight.key)) }
         for key in entries.keys { removedResources.insert(resourceID(key)) }
+        clearAccountCache()
+    }
+
+    func clearAccountCache() {
+        generation.advance()
+        confirmedVersions.removeAll()
         invalidate { _ in true }
     }
 
@@ -198,6 +244,7 @@ actor ChatOriginalFileStore {
         guard !accountID.isEmpty, !resource.path.isEmpty, resource.maximumBytes > 0 else { throw URLError(.badURL) }
         let key = ChatOriginalFileKey(accountID: accountID, resource: resource)
         guard !removedResources.contains(resourceID(key)) else { throw CancellationError() }
+        if let version = confirmedVersions[resourceID(key)], version != key.version { throw CancellationError() }
         if let mediaExpiresAt = resource.mediaExpiresAt,
            ChatMediaExpiryPolicy.isExpired(mediaExpiresAt, now: now()) {
             throw URLError(.resourceUnavailable)
@@ -290,9 +337,10 @@ actor ChatOriginalFileStore {
             trim(reserving: bytes)
             let current = entries.values.filter(\.persistent).reduce(0) { $0 + $1.bytes }
             let persistent = bytes <= capacity && current <= capacity - bytes
-            let url = persistent ? try disk.commit(temporary, key: flight.key, mediaExpiresAt: mediaExpiresAt) : temporary
+            let url = persistent ? try disk.commit(temporary, key: flight.key, mediaExpiresAt: mediaExpiresAt,
+                                                   videoRoomHash: flight.videoRoomHash) : temporary
             entries[flight.key] = Entry(url: url, bytes: bytes, persistent: persistent, mediaExpiresAt: mediaExpiresAt,
-                                       accessed: Date(), permit: persistent ? nil : permit)
+                                       videoRoomHash: flight.videoRoomHash, accessed: Date(), permit: persistent ? nil : permit)
             for consumer in consumers {
                 if bytes <= consumer.maximumBytes {
                     consumer.continuation.resume(returning: lease(flight.key, session: consumer.session))

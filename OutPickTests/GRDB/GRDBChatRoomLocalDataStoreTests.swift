@@ -4,6 +4,28 @@ import Testing
 @testable import OutPick
 
 struct GRDBChatRoomLocalDataStoreTests {
+    @Test func legacyVideoPathsAreLimitedToOriginalsInTheExitedRoom() async throws {
+        let database = try TemporaryAppDatabase.make()
+        let messages = GRDBChatMessageStore(database: database)
+        let cleanup = GRDBChatRoomLocalDataStore(database: database)
+        let video = Attachment(type: .video, index: 0, pathThumb: "video/thumb", pathOriginal: "video/display",
+                               width: 100, height: 100, bytesOriginal: 100, hash: "video")
+        let photo = Attachment(type: .image, index: 1, pathThumb: "photo/thumb", pathOriginal: "photo/display",
+                               width: 100, height: 100, bytesOriginal: 100, hash: "photo")
+        try await messages.saveChatMessages([
+            GRDBTestFixtures.message(roomID: "one", attachments: [video, photo]),
+            GRDBTestFixtures.message(roomID: "two", attachments: [photo])
+        ])
+        let indexed = ChatRoomMediaIndexEntry(
+            roomID: "one", messageID: "gallery-only", idx: 0, seq: 2, senderUID: "user-1", type: .video,
+            thumbKey: "thumb", originalKey: "original", thumbURL: "gallery/thumb", originalURL: "gallery/display",
+            width: 10, height: 10, bytesOriginal: 100, duration: 10, hash: "gallery", isDeleted: false, sentAt: Date()
+        )
+        try GRDBChatMediaIndexStore(database: database).upsertMediaIndexEntries([indexed])
+        #expect(try await cleanup.videoOriginalPaths(roomID: "one") == [video.originalResourcePath, "gallery/display"])
+        #expect(try await cleanup.videoOriginalPaths(roomID: "two").isEmpty)
+    }
+
     @Test func transientCleanupKeepsOutboxAndProfileCache() async throws {
         let database = try TemporaryAppDatabase.make()
         let messageStore = GRDBChatMessageStore(database: database)

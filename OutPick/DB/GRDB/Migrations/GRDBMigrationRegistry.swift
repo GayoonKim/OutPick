@@ -21,6 +21,7 @@ enum GRDBMigrationRegistry {
         "removeSenderEmailFromChatMessage",
         "extendChatOutgoingOutboxForMediaV2",
         "storeChatMediaUploadSession",
+        "bindChatOutboxToDeviceSession",
         "createChatDeletionSync",
         "addDeletionMarkerSenderPolicy",
         "addRoomRoleEventToChatMessage",
@@ -166,6 +167,15 @@ enum GRDBMigrationRegistry {
         migrator.registerMigration("storeChatMediaUploadSession") { db in
             try addColumnIfMissing("sessionPayloadJSON", to: "chatOutgoingOutbox", in: db) {
                 $0.add(column: "sessionPayloadJSON", .text)
+            }
+        }
+        migrator.registerMigration("bindChatOutboxToDeviceSession") { db in
+            try db.create(table: "chatSessionOwner") { table in
+                table.column("accountID", .text).notNull().primaryKey()
+                table.column("sessionVersion", .integer)
+            }
+            try addColumnIfMissing("sessionVersion", to: "chatOutgoingOutbox", in: db) {
+                $0.add(column: "sessionVersion", .integer)
             }
         }
         migrator.registerMigration("createChatDeletionSync") { db in

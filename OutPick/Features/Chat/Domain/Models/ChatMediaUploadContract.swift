@@ -94,5 +94,7 @@ struct ChatMediaProcessingSnapshot: Codable, Equatable, Sendable {
 
 enum ChatMediaRestoreReconciliationResult: Equatable, Sendable {
     case resume(ChatMediaProcessingSnapshot)
+    case resumeUpload
+    case awaitingConfirmation
     case manualRetry
 }

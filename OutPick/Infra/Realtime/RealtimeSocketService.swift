@@ -652,6 +652,7 @@ actor RealtimeSocketService {
     private var messageIngressTask: Task<Void, Never>?
     private var identity: SocketSessionIdentity?
     private var socketGeneration: UInt64 = 0
+    private var sessionConnectedTask: Task<Void, Never>?
 
     private var clientPolicy = ReconnectPolicy(maxAttempts: 5, baseDelay: 0.5, maxDelay: 8.0, jitter: 0.3)
     private var serverPolicy: ReconnectPolicy?
@@ -675,6 +676,10 @@ actor RealtimeSocketService {
     private let userBlockVisibilityStore: any UserBlockVisibilityChecking
     private let orderingClock: RealtimeOrderingClock
     private let reconnectIdentityRefresher: @Sendable (SocketSessionIdentity) async throws -> SocketSessionIdentity
+    private let onSessionReplaced: @Sendable (String, String) async -> Void
+    private let onSessionVerificationNeeded: @Sendable (String) async -> Bool
+    private let canSendForSession: @MainActor @Sendable (String) -> Bool
+    private let onSessionConnected: @MainActor @Sendable (String) -> Void
     private struct RoomClosedObserver {
         let roomID: String
         let continuation: AsyncStream<RealtimeRoomClosureEvent>.Continuation
@@ -693,6 +698,7 @@ actor RealtimeSocketService {
     }
     private var deletionObservers = [UUID: DeletionObserver]()
     private var removedMembershipEvents = [String: RealtimeRoomMembershipRemovalEvent]()
+    private var roomRemovalHandler: (@MainActor @Sendable (String, RealtimeRoomMembershipRemovalEvent) -> Void)?
     private var authoritativeRoomClosureState = RealtimeAuthoritativeRoomClosureState()
 
     #if DEBUG
@@ -711,12 +717,20 @@ actor RealtimeSocketService {
         orderingClock: RealtimeOrderingClock = LiveRealtimeOrderingClock(),
         reconnectIdentityRefresher: @escaping @Sendable (SocketSessionIdentity) async throws -> SocketSessionIdentity = {
             try await SocketSessionIdentity.refreshingIDToken(for: $0)
-        }
+        },
+        onSessionReplaced: @escaping @Sendable (String, String) async -> Void = { _, _ in },
+        onSessionVerificationNeeded: @escaping @Sendable (String) async -> Bool = { _ in true },
+        canSendForSession: @escaping @MainActor @Sendable (String) -> Bool = { _ in true },
+        onSessionConnected: @escaping @MainActor @Sendable (String) -> Void = { _ in }
     ) {
         self.gapRecoveryLoader = gapRecoveryLoader
         self.userBlockVisibilityStore = userBlockVisibilityStore
         self.orderingClock = orderingClock
         self.reconnectIdentityRefresher = reconnectIdentityRefresher
+        self.onSessionReplaced = onSessionReplaced
+        self.onSessionVerificationNeeded = onSessionVerificationNeeded
+        self.canSendForSession = canSendForSession
+        self.onSessionConnected = onSessionConnected
         startPathMonitor()
     }
 
@@ -762,6 +776,9 @@ actor RealtimeSocketService {
     }
 
     func disconnect() {
+        clearRoomRemovalEvents()
+        roomRemovalHandler = nil
+        sessionConnectedTask?.cancel()
         allowReconnect = false
         reconnectState.cancelReconnect()
         invalidateRoomJoinState(
@@ -775,6 +792,7 @@ actor RealtimeSocketService {
     }
 
     func suspendForBackground() async {
+        sessionConnectedTask?.cancel()
         allowReconnect = false
         reconnectState.cancelReconnect()
         failConnectWaiters(with: SocketError.connectionFailed(["background disconnect"]))
@@ -790,6 +808,8 @@ actor RealtimeSocketService {
     }
 
     func resetMembership() {
+        clearRoomRemovalEvents()
+        roomRemovalHandler = nil
         joinedRooms.removeAll()
         pendingRooms.removeAll()
         pendingCreatedRooms.removeAll()
@@ -872,7 +892,8 @@ actor RealtimeSocketService {
         if let previousSession {
             await previousSession.actor.finish()
         }
-        await strictActor.start()
+        // 새 구독으로 교체된 동안 도착한 마지막 메시지도 서버에서 확인한다.
+        await strictActor.start(auditingServer: true)
 
         let deletionConsumer = makeDeletionConsumer(roomID: roomID)
         return ChatRoomSocketSession(
@@ -1001,6 +1022,16 @@ actor RealtimeSocketService {
         }
     }
 
+    func setRoomRemovalHandler(_ handler: @escaping @MainActor @Sendable (String, RealtimeRoomMembershipRemovalEvent) -> Void) {
+        roomRemovalHandler = handler
+    }
+
+    private func clearRoomRemovalEvents() {
+        removedMembershipEvents.removeAll()
+        roomMembershipRemovedObservers.values.forEach { $0.continuation.finish() }
+        roomMembershipRemovedObservers.removeAll()
+    }
+
     func observeRoomMembershipRemoved(
         roomID: String
     ) -> AsyncStream<RealtimeRoomMembershipRemovalEvent> {
@@ -1028,6 +1059,7 @@ actor RealtimeSocketService {
         _ message: ChatMessage,
         ackTimeout: Double = 5.0
     ) async throws -> ChatMessageSendReceipt {
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -1222,6 +1254,7 @@ actor RealtimeSocketService {
         guard !attachments.isEmpty else {
             throw makeSocketError(code: -2, message: "이미지 attachment가 비어 있습니다.")
         }
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -1290,6 +1323,7 @@ actor RealtimeSocketService {
         senderAvatarPath: String? = nil,
         ackTimeout: Double = 5.0
     ) async throws -> ChatMessageSendReceipt {
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -1361,6 +1395,7 @@ actor RealtimeSocketService {
         let trimmedMessageID = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedMessageID.isEmpty else { throw LookbookChatShareError.server("invalid_message_id") }
         guard sharedContent.isValid else { throw LookbookChatShareError.invalidSharedContent }
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else { throw LookbookChatShareError.socketDisconnected }
 
         let now = Date()
@@ -1533,6 +1568,7 @@ actor RealtimeSocketService {
         cancelReconnectState: Bool = true
     ) {
         let didChangeUser = identity.map { $0.uid != newIdentity.uid } ?? false
+        sessionConnectedTask?.cancel()
         socketGeneration &+= 1
         if cancelReconnectState {
             reconnectState.cancelReconnect()
@@ -1542,6 +1578,7 @@ actor RealtimeSocketService {
             error: Self.makeSocketError(code: -1009, message: "소켓 client가 교체됐습니다.")
         )
         if didChangeUser {
+            clearRoomRemovalEvents()
             tearDownRoomStreams()
             admissionState.reset()
             routingState.reset()
@@ -1616,6 +1653,17 @@ actor RealtimeSocketService {
                 serverConnectReady: { [weak self] data in
                     Task { await self?.handleServerConnectReady(data, generation: generation) }
                 },
+                sessionReplaced: { [weak self] data in
+                    guard let payload = data.first as? [String: Any],
+                          payload["reason"] as? String == "device_session_replaced",
+                          let operationID = payload["operationID"] as? String else { return }
+                    Task { await self?.handleSessionReplaced(operationID: operationID, generation: generation) }
+                },
+                deliveryGap: { [weak self] data in
+                    guard let payload = data.first as? [String: Any],
+                          let roomID = payload["roomID"] as? String else { return }
+                    Task { await self?.handleDeliveryGap(roomID: roomID, generation: generation) }
+                },
                 chatMessage: { [weak messageIngressQueue] data in
                     messageIngressQueue?.enqueue(
                         data: data,
@@ -1648,8 +1696,7 @@ actor RealtimeSocketService {
                 },
                 roomMembershipRemoved: { [weak self] data in
                     Task {
-                        guard await self?.isCurrentSocketGeneration(generation) == true else { return }
-                        await self?.handleRoomMembershipRemovedData(data)
+                        await self?.handleRoomMembershipRemovedData(data, generation: generation)
                     }
                 },
                 messageDeleted: { [weak messageIngressQueue] data in
@@ -1667,6 +1714,12 @@ actor RealtimeSocketService {
             )
         )
         listenerBinder = binder
+    }
+
+    private func handleDeliveryGap(roomID: String, generation: UInt64) async {
+        guard generation == socketGeneration, let session = visibleStrictSession,
+              session.lease.roomID == roomID else { return }
+        await session.actor.recoverAfterDeliveryFailure()
     }
 
     private func handleConnected(generation: UInt64) {
@@ -1688,10 +1741,23 @@ actor RealtimeSocketService {
         }
 
         resumeConnectWaiters()
+        if let uid = identity?.uid {
+            sessionConnectedTask?.cancel()
+            sessionConnectedTask = Task { @MainActor [onSessionConnected] in
+                guard !Task.isCancelled else { return }
+                onSessionConnected(uid)
+            }
+        }
     }
 
-    private func handleSocketError(_ data: [Any], generation: UInt64) {
+    private func handleSocketError(_ data: [Any], generation: UInt64) async {
         guard generation == socketGeneration else { return }
+        if (data.first as? [String: Any])?["message"] as? String == "device_session_replaced" {
+            let uid = identity?.uid
+            closeReplacedSession(generation: generation)
+            if let uid { _ = await onSessionVerificationNeeded(uid) }
+            return
+        }
         print("소켓 에러:", data)
         failConnectWaiters(with: SocketError.connectionFailed(data))
         reconnectState.invalidateConnectWatchdog()
@@ -1699,8 +1765,20 @@ actor RealtimeSocketService {
         scheduleManualRetryIfNeeded()
     }
 
+    private func closeReplacedSession(generation: UInt64) {
+        guard generation == socketGeneration else { return }
+        disconnect()
+    }
+
+    private func handleSessionReplaced(operationID: String, generation: UInt64) async {
+        guard generation == socketGeneration, let uid = identity?.uid else { return }
+        closeReplacedSession(generation: generation)
+        await onSessionReplaced(uid, operationID)
+    }
+
     private func handleSocketDisconnect(_ data: [Any], generation: UInt64) async {
         guard generation == socketGeneration else { return }
+        sessionConnectedTask?.cancel()
         print("소켓 디스커넥트:", data)
         await suspendVisibleStrictSession()
         pendingRooms.formUnion(joinedRooms)
@@ -1768,8 +1846,9 @@ actor RealtimeSocketService {
         ))
     }
 
-    private func handleRoomMembershipRemovedData(_ data: [Any]) async {
-        guard let dict = data.first as? [String: Any],
+    private func handleRoomMembershipRemovedData(_ data: [Any], generation: UInt64) async {
+        guard generation == socketGeneration, let uid = identity?.uid,
+              let dict = data.first as? [String: Any],
               let roomID = dict["roomID"] as? String,
               let reason = dict["reason"] as? String else { return }
         let event = RealtimeRoomMembershipRemovalEvent(
@@ -1779,9 +1858,11 @@ actor RealtimeSocketService {
         )
         removedMembershipEvents[roomID] = event
         await removeRealtimeRoomState(roomID)
+        guard generation == socketGeneration, identity?.uid == uid, removedMembershipEvents[roomID] == event else { return }
         for observer in roomMembershipRemovedObservers.values where observer.roomID == roomID {
             observer.continuation.yield(event)
         }
+        await roomRemovalHandler?(uid, event)
     }
 
     private func publishRoomClosed(_ event: RealtimeRoomClosureEvent) {
@@ -2117,12 +2198,21 @@ actor RealtimeSocketService {
         }
     }
 
+    private func requireConfirmedSession() async throws {
+        let generation = socketGeneration
+        guard let uid = identity?.uid, await canSendForSession(uid),
+              generation == socketGeneration, !Task.isCancelled else {
+            throw DeviceSessionError.sessionUnavailable
+        }
+    }
+
     private func emitAck(
         event: String,
         _ body: [String: Any],
         timeout: Double,
         failureMessage: String
     ) async throws {
+        try await requireConfirmedSession()
         guard let socket else {
             throw makeSocketError(code: -1, message: "소켓을 초기화하지 못했습니다.")
         }
@@ -2149,6 +2239,7 @@ actor RealtimeSocketService {
         timeout: Double,
         failureMessage: String
     ) async throws -> [String: Any] {
+        try await requireConfirmedSession()
         guard let socket, socket.status == .connected else {
             throw Self.makeSocketError(code: -1009, message: "소켓이 연결되어 있지 않습니다.")
         }
@@ -2441,6 +2532,14 @@ private extension RealtimeSocketService {
             return
         }
 
+        guard await onSessionVerificationNeeded(sourceIdentity.uid) else {
+            if allowReconnect, identity == sourceIdentity {
+                reconnectState.requestReconnect()
+                scheduleManualRetryIfNeeded()
+            }
+            return
+        }
+        guard allowReconnect, identity == sourceIdentity, reconnectState.needsReconnect else { return }
         let refreshedIdentity: SocketSessionIdentity
         do {
             refreshedIdentity = try await reconnectIdentityRefresher(sourceIdentity)

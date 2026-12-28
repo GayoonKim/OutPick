@@ -6,6 +6,7 @@ enum ChatMediaUploadTurnLane: String, Sendable {
 }
 
 protocol ChatMediaUploadTurnQueueProtocol: Sendable {
+    func contains(lane: ChatMediaUploadTurnLane, uploadID: String) async -> Bool
     func register(lane: ChatMediaUploadTurnLane, uploadIDs: [String]) async
     func acquire(lane: ChatMediaUploadTurnLane, uploadID: String) async throws
     func release(lane: ChatMediaUploadTurnLane, uploadID: String) async
@@ -98,6 +99,11 @@ actor ChatMediaUploadTurnQueue: ChatMediaUploadTurnQueueProtocol {
             state.order.append(uploadID)
         }
         lanes[lane] = state
+    }
+
+    func contains(lane: ChatMediaUploadTurnLane, uploadID: String) -> Bool {
+        guard let state = lanes[lane] else { return false }
+        return state.active.contains(uploadID) || state.order.contains(uploadID)
     }
 
     func snapshot(lane: ChatMediaUploadTurnLane) -> ChatMediaUploadTurnQueueSnapshot {

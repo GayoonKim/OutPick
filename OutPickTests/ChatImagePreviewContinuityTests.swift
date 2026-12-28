@@ -19,6 +19,24 @@ private final class SpinnerTraceRecorder: @unchecked Sendable {
 
 @MainActor
 final class ChatImagePreviewContinuityTests: XCTestCase {
+    func testVideoPreviewKeepsThumbnailWhenPlaybackAccessChanges() throws {
+        let cell = ChatImagePreviewCell(frame: .zero)
+        let image = UIImage()
+        let video = Attachment(type: .video, index: 0, pathThumb: "video/thumb", pathOriginal: "video/display",
+                               width: 100, height: 100, bytesOriginal: 100, hash: "video")
+        let badge = try XCTUnwrap(cell.contentView.subviews.first { view in
+            view.subviews.contains { $0 is UIImageView } && view.subviews.contains { $0 is UILabel }
+        })
+        let icon = try XCTUnwrap(badge.subviews.first as? UIImageView)
+        for allowed in [true, false, true] {
+            cell.configure(with: .init(id: "one", displayIndex: 0, attachment: video, durationText: "0:10",
+                                       canPlayVideo: allowed), image: allowed ? image : nil)
+            XCTAssertEqual(icon.isHidden, !allowed)
+            XCTAssertFalse(badge.isHidden)
+            XCTAssertTrue(try imageView(in: cell).image === image)
+        }
+    }
+
     func testSpinnerTracePairsActualStartWithImageAndReuse() {
         let recorder = SpinnerTraceRecorder()
         let cell = ChatImagePreviewCell(frame: .zero)

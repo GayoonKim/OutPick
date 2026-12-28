@@ -429,7 +429,8 @@ extension ChatMessage {
         }
 
         // Attachments (meta-only)
-        let attachments = ChatMessage.parseAttachments(from: dict)
+        let isVisible = (dict["moderationVisibilityState"] as? String ?? "visible") == "visible"
+        let attachments = isVisible && !isDeleted ? ChatMessage.parseAttachments(from: dict) : []
         let mediaExpiresAt = parseSentAt(dict["mediaExpiresAt"])
 
         // Flags (optional)
@@ -473,16 +474,22 @@ extension ChatMessage {
     private static func parseAttachments(from dict: [String: Any]) -> [Attachment] {
         // 기본은 "attachments" 키, 레거시는 "images" 키도 허용
         let rawArray = (dict["attachments"] as? [Any]) ?? (dict["images"] as? [Any]) ?? []
+        let readyIDs = (dict["readyAttachmentIDs"] as? [String]).map(Set.init)
         var result: [Attachment] = []
         result.reserveCapacity(rawArray.count)
 
         for (i, any) in rawArray.enumerated() {
             guard let item = any as? [String: Any] else { continue }
+            guard item["isHidden"] as? Bool != true, item["isDeleted"] as? Bool != true,
+                  (item["moderationVisibilityState"] as? String ?? "visible") == "visible" else { continue }
+            if let readyIDs {
+                guard let id = item["attachmentID"] as? String, readyIDs.contains(id) else { continue }
+            }
             guard let attachment = makeAttachment(from: item, fallbackIndex: i) else { continue }
             result.append(attachment)
         }
 
-        if !result.isEmpty {
+        if !rawArray.isEmpty {
             return result
         }
 

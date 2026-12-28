@@ -75,6 +75,7 @@ actor ChatMediaExpiryCacheIndex {
         let ownerAccountHash: String
         let resourceHash: String
         let imageCacheIdentity: String
+        let pathHash: String?
         let originalCacheIdentity: String
         let expiresAtMillis: Int64
 
@@ -120,7 +121,8 @@ actor ChatMediaExpiryCacheIndex {
         isAvailable = true
     }
 
-    func register(resource: ChatMediaCacheResource, accountID: String, now: Date = Date()) throws {
+    func register(resource: ChatMediaCacheResource, accountID: String, now: Date = Date(),
+                  imageCachePath: String? = nil) throws {
         guard isAvailable, !needsCacheRecovery else { throw CocoaError(.fileReadCorruptFile) }
         guard case .attachment(let generation, let mediaExpiresAt) = resource.scope,
               !resource.path.isEmpty,
@@ -140,7 +142,8 @@ actor ChatMediaExpiryCacheIndex {
             id: resourceHash,
             ownerAccountHash: accountHash,
             resourceHash: resourceHash,
-            imageCacheIdentity: "imageCache|\(resource.path)".sha256(),
+            imageCacheIdentity: "imageCache|\(imageCachePath ?? resource.path)".sha256(),
+            pathHash: resource.path.sha256(),
             originalCacheIdentity: originalIdentity,
             expiresAtMillis: Int64((mediaExpiresAt.timeIntervalSince1970 * 1_000).rounded(.down))
         )
@@ -153,6 +156,15 @@ actor ChatMediaExpiryCacheIndex {
 
     func expiredEntries(at now: Date) -> [Entry] {
         entries.values.filter { $0.expiresAtMillis <= Int64((now.timeIntervalSince1970 * 1_000).rounded(.down)) }
+    }
+
+    func imageIdentities(path: String, accountID: String) -> Set<String> {
+        let owner = accountID.sha256()
+        let identity = "imageCache|\(path)".sha256()
+        let pathHash = path.sha256()
+        return Set(entries.values.filter { $0.ownerAccountHash == owner &&
+            ($0.pathHash == pathHash || $0.imageCacheIdentity == identity) }
+            .map(\.imageCacheIdentity))
     }
 
     func isAvailable(path: String, at now: Date) -> Bool {

@@ -113,6 +113,12 @@ extension ChatViewController {
             else { setPendingImageUploadState(.processing, for: messageID) }
             await operation()
             await finishStagedMediaPresentation()
+        } catch ChatMediaUploadTurnError.duplicateRequest {
+            // 기존 작업이 실행권을 보유한 동안 새 작업이 실패 처리하거나 대신 반환하지 않는다.
+            return
+        } catch is CancellationError {
+            await mediaUploadUseCase.finishImageUploadTurn(uploadID: messageID)
+            return
         } catch {
             if isVideo { markPendingVideoUploadFailed(messageID: messageID) }
             else { markPendingImageUploadFailed(messageID: messageID) }
@@ -128,12 +134,20 @@ extension ChatViewController {
         pairs: [ProcessedImage],
         clientMutationID: String = UUID().uuidString
     ) async {
-        let result = await enqueuePendingImageMessage(
-            roomID: roomID,
-            messageID: messageID,
-            pairs: pairs,
-            clientMutationID: clientMutationID
-        )
+        let result: ChatMediaProcessingSnapshot?
+        do {
+            result = try await enqueuePendingImageMessage(
+                roomID: roomID,
+                messageID: messageID,
+                pairs: pairs,
+                clientMutationID: clientMutationID
+            )
+        } catch ChatMediaUploadTurnError.duplicateRequest {
+            return
+        } catch {
+            if !Task.isCancelled { deferMediaConfirmation() }
+            return
+        }
         guard let snapshot = result else {
             if !mediaConfirmationsInFlight.contains(messageID) {
                 await mediaUploadUseCase.finishImageUploadTurn(uploadID: messageID)
@@ -153,12 +167,12 @@ extension ChatViewController {
         }
     }
 
-    func enqueuePendingImageMessage(
+    private func enqueuePendingImageMessage(
         roomID: String,
         messageID: String,
         pairs: [ProcessedImage],
         clientMutationID: String
-    ) async -> ChatMediaProcessingSnapshot? {
+    ) async throws -> ChatMediaProcessingSnapshot? {
         do {
             let snapshot = try await mediaUploadUseCase.enqueueImageProcessing(
                 pairs: pairs,
@@ -166,10 +180,12 @@ extension ChatViewController {
                 uploadID: messageID,
                 clientMutationID: clientMutationID,
                 onWaitingForSlot: { [weak self] in
-                    await self?.outgoingOutboxUseCase.markMediaAttempt(messageID: messageID,
+                    guard let self, !self.mediaSessionInvalidated, !Task.isCancelled else { throw CancellationError() }
+                    try await self.outgoingOutboxUseCase.markMediaAttempt(messageID: messageID,
                         clientMutationID: clientMutationID, kind: "images")
+                    try Task.checkCancellation()
                     await MainActor.run {
-                        self?.setPendingImageUploadState(.waitingForSlot, for: messageID)
+                        self.setPendingImageUploadState(.waitingForSlot, for: messageID)
                     }
                 },
                 onReservation: { [weak self] reservation in
@@ -185,26 +201,29 @@ extension ChatViewController {
                     }
                 }
             )
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return nil }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
             return snapshot
+        } catch ChatMediaUploadTurnError.duplicateRequest {
+            throw ChatMediaUploadTurnError.duplicateRequest
         } catch {
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return nil }
+            if case ChatMediaUploadError.confirmationPending = error {
+                deferMediaConfirmation()
+                return nil
+            }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }
             let serverAccess = await loadRoomAccessAfterOutgoingFailure()
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return nil }
             let wasRemovedByModeration = wasRemovedInMemory || serverAccess == .banned
             await mediaUploadUseCase.cacheFailedImageThumbnails(pairs)
-            if !wasRemovedByModeration, let message = await MainActor.run(body: {
-                self.stagedMessageForOutbox(messageID: messageID)
-            }) {
-                await markOutgoingMessageFailed(message, error: error)
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return nil }
+            if !wasRemovedByModeration, let message = stagedMessageForOutbox(messageID: messageID),
+               await markOutgoingMessageFailed(message, error: error) {
+                markPendingImageUploadFailed(messageID: messageID)
             }
-            await MainActor.run {
-                if !wasRemovedByModeration {
-                    self.markPendingImageUploadFailed(messageID: messageID)
-                }
-            }
-            await MainActor.run { self.failMediaNetworkSession(error) }
             print("업로드 실패:", error)
             return nil
         }
@@ -223,10 +242,12 @@ extension ChatViewController {
                 uploadID: messageID,
                 clientMutationID: clientMutationID,
                 onWaitingForSlot: { [weak self] in
-                    await self?.outgoingOutboxUseCase.markMediaAttempt(messageID: messageID,
+                    guard let self, !self.mediaSessionInvalidated, !Task.isCancelled else { throw CancellationError() }
+                    try await self.outgoingOutboxUseCase.markMediaAttempt(messageID: messageID,
                         clientMutationID: clientMutationID, kind: "video")
+                    try Task.checkCancellation()
                     await MainActor.run {
-                        self?.setPendingVideoUploadState(.waitingForSlot, for: messageID)
+                        self.setPendingVideoUploadState(.waitingForSlot, for: messageID)
                     }
                 },
                 onReservation: { [weak self] reservation in
@@ -242,6 +263,10 @@ extension ChatViewController {
                     }
                 }
             )
+            guard !mediaSessionInvalidated, !Task.isCancelled else {
+                await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
+                return
+            }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
             await monitorMediaProcessing(
                 roomID: roomID,
@@ -254,11 +279,28 @@ extension ChatViewController {
                (stagedMessageForOutbox(messageID: messageID)?.seq ?? 0) <= 0 {
                 await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
             }
+        } catch ChatMediaUploadTurnError.duplicateRequest {
+            return
         } catch {
+            guard !mediaSessionInvalidated, !Task.isCancelled else {
+                if !(error is CancellationError) {
+                    await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
+                }
+                return
+            }
+            if case ChatMediaUploadError.confirmationPending = error {
+                deferMediaConfirmation()
+                await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
+                return
+            }
             let wasRemovedInMemory = await MainActor.run {
                 self.isMembershipRemovedByModeration
             }
             let serverAccess = await loadRoomAccessAfterOutgoingFailure()
+            guard !mediaSessionInvalidated, !Task.isCancelled else {
+                await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
+                return
+            }
             let wasRemovedByModeration = wasRemovedInMemory || serverAccess == .banned
             if wasRemovedByModeration {
                 await MainActor.run {
@@ -270,17 +312,10 @@ extension ChatViewController {
                 }
             }
             
-            if !wasRemovedByModeration, let message = await MainActor.run(body: {
-                self.stagedMessageForOutbox(messageID: messageID)
-            }) {
-                await markOutgoingMessageFailed(message, error: error)
+            if !wasRemovedByModeration, let message = stagedMessageForOutbox(messageID: messageID),
+               await markOutgoingMessageFailed(message, error: error) {
+                markPendingVideoUploadFailed(messageID: messageID)
             }
-            await MainActor.run {
-                if !wasRemovedByModeration {
-                    self.markPendingVideoUploadFailed(messageID: messageID)
-                }
-            }
-            await MainActor.run { self.failMediaNetworkSession(error) }
             print("동영상 업로드 실패:", error)
             if !mediaConfirmationsInFlight.contains(messageID) {
                 await mediaUploadUseCase.finishVideoUploadTurn(uploadID: messageID)
@@ -305,17 +340,13 @@ extension ChatViewController {
             }
             if alreadyConfirmed { return }
             await markOutgoingMediaProcessing(messageID: messageID, snapshot: snapshot)
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return }
             if snapshot.processingStatus == .ready {
-                await MainActor.run {
-                    self.pendingMediaUploadStore.markServerReady(for: messageID)
-                    if isVideo { self.setPendingVideoUploadState(.processing, for: messageID) }
-                    else { self.setPendingImageUploadState(.processing, for: messageID) }
-                }
                 // Socket 누락 시에도 공개 원본 메시지를 읽어 같은 수신 경로로 확정한다.
-                if let confirmed = try? await mediaUploadUseCase.confirmedMessage(roomID: roomID, messageID: messageID) {
-                    await handleIncomingMessage(confirmed)
-                }
+                await restorePublishedMedia(roomID: roomID, messageID: messageID)
+                return
             }
+            guard !mediaSessionInvalidated, !Task.isCancelled else { return }
             let isTerminal = await MainActor.run { () -> Bool in
                 let setState: (ChatPendingMediaUploadState) -> Void = { state in
                     if isVideo {
@@ -335,12 +366,6 @@ extension ChatViewController {
                     setState(.processing)
                     return false
                 case .ready:
-                    guard (self.stagedMessageForOutbox(messageID: messageID)?.seq ?? 0) > 0 else { return false }
-                    if isVideo {
-                        self.finishPendingVideoUpload(messageID: messageID)
-                    } else {
-                        self.finishPendingImageUpload(messageID: messageID)
-                    }
                     return true
                 case .failed, .canceled:
                     setState(.failed)
@@ -366,25 +391,8 @@ extension ChatViewController {
             } catch {
                 consecutiveFailures += 1
                 if consecutiveFailures >= 3 {
-                    await MainActor.run { self.failMediaNetworkSession(error) }
+                    self.deferMediaConfirmation()
                     break
-                }
-            }
-        }
-        if Task.isCancelled || consecutiveFailures >= 3 {
-            await outgoingOutboxUseCase.markMediaRestoreRequiresManualRetry(messageID: messageID)
-            if let terminal = try? await mediaUploadUseCase.cancelMediaProcessing(roomID: roomID,
-                uploadID: messageID, clientMutationID: clientMutationID) {
-                await outgoingOutboxUseCase.markMediaProcessing(messageID: messageID, snapshot: terminal)
-                if terminal.processingStatus == .ready {
-                    await MainActor.run {
-                        self.pendingMediaUploadStore.markServerReady(for: messageID)
-                        if isVideo { self.setPendingVideoUploadState(.processing, for: messageID) }
-                        else { self.setPendingImageUploadState(.processing, for: messageID) }
-                    }
-                    if let confirmed = try? await mediaUploadUseCase.confirmedMessage(roomID: roomID, messageID: messageID) {
-                        await handleIncomingMessage(confirmed)
-                    }
                 }
             }
         }

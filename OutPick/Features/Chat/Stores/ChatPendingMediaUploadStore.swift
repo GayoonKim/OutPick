@@ -235,13 +235,11 @@ final class ChatPendingMediaUploadStore {
         return nil
     }
 
-    func cancelAllTasks() {
-        for record in imageUploads.values {
-            record.task?.cancel()
-        }
-        for record in videoUploads.values {
-            record.task?.cancel()
-        }
+    @discardableResult
+    func cancelAllTasks() -> [Task<Void, Never>] {
+        let tasks = imageUploads.values.compactMap(\.task) + videoUploads.values.compactMap(\.task)
+        for task in tasks { task.cancel() }
+        return tasks
     }
 
     var activeMessageIDs: [String] { Array(imageUploads.keys) + Array(videoUploads.keys) }

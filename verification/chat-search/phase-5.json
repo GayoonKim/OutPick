@@ -95,7 +95,7 @@
         "GRDBChatSearchStoreTests/deletionMarkerWinsAgainstLateCandidatePage()",
         "GRDBChatSearchStoreTests/visibilityRevisionRejectsBothWriteOrdersAndRollsBackOnFailure()",
         "AppDatabaseMigrationTests/senderUIDRebuilderRemovesLegacySenderIDAndBackfillsValidRows()",
-        "AppDatabaseMigrationTests/freshDatabaseAppliesTwentySevenMigrationsWithoutLegacyColumns()",
+        "AppDatabaseMigrationTests/freshDatabaseAppliesAllMigrationsWithoutLegacyColumns()",
         "AccountDeletionLocalDataCleanupTests/deletesEveryUserScopedGRDBTable()",
         "GRDBChatDeletionSyncStoreTests/applyScrubsMessageReplySearchMediaAndOutboxAtomically()",
         "GRDBChatDeletionSyncStoreTests/revisionGapRollsBackScrubAndCursor()",

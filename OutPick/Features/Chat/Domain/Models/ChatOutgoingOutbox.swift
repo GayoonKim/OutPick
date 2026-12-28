@@ -14,6 +14,7 @@ enum ChatOutgoingOutboxKind: String, Codable, Equatable, Sendable {
 }
 
 enum ChatOutgoingOutboxStage: String, Codable, Equatable, Sendable {
+    case waitingForTurn
     case needsUpload
     case uploading
     case uploaded
@@ -42,10 +43,22 @@ struct ChatOutgoingOutboxRecord: Codable, Equatable, Sendable {
     var terminalAt: Date? = nil
     var expiresAt: Date? = nil
     var sessionPayloadJSON: String? = nil
+    var sessionVersion: Int? = nil
+
+    func canResumeWaitingUpload(sessionVersion currentVersion: Int?) -> Bool {
+        // 서버 예약을 시작하기 전 대기 중이던 전송만 같은 로그인에서 이어간다.
+        guard let currentVersion, currentVersion == sessionVersion else { return false }
+        return kind != .text && stage == .waitingForTurn && localPayloadJSON != nil
+            && sessionPayloadJSON == nil && uploadID == nil && uploadedPayloadJSON == nil
+            && processingStatus == nil && lastError == nil
+    }
 
     var requiresManualMediaRetryAfterRestore: Bool {
         switch stage {
-        case .needsUpload, .uploaded, .failed:
+        case .needsUpload:
+            // 예약 요청 직전에 저장한 식별자가 있으면 복귀 시 같은 요청의 상태부터 조회한다.
+            return sessionPayloadJSON == nil
+        case .waitingForTurn, .uploaded, .failed:
             return true
         case .uploading, .queued, .processing, .sending, .canceled, .expired:
             return false

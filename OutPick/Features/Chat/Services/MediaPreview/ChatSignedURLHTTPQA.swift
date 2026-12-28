@@ -63,6 +63,7 @@ struct ChatSignedURLQAHTTPClient: ChatSignedURLQAHTTP {
 /// 지정한 개발 QA 메시지 한 개만 관측한다. 서명 URL은 실행 중 메모리 밖으로 나가지 않는다.
 @MainActor
 final class ChatSignedURLHTTPQA {
+    private let roomID: String
     private let messageID: String
     private let http: any ChatSignedURLQAHTTP
     private let now: () -> Date
@@ -73,12 +74,13 @@ final class ChatSignedURLHTTPQA {
     private var valid = true
     private var targetPath: String?
 
-    init(messageID: String, http: any ChatSignedURLQAHTTP = ChatSignedURLQAHTTPClient(),
+    init(messageID: String, roomID: String = "MFBgh49togDCjlnPt4CM",
+         http: any ChatSignedURLQAHTTP = ChatSignedURLQAHTTPClient(),
          now: @escaping () -> Date = Date.init,
          sleep: @escaping (TimeInterval) async throws -> Void = {
              try await Task.sleep(nanoseconds: UInt64(max(0, $0) * 1_000_000_000))
          }, record: @escaping (ChatSignedURLQARecord) -> Void) {
-        self.messageID = messageID; self.http = http; self.now = now
+        self.roomID = roomID; self.messageID = messageID; self.http = http; self.now = now
         self.sleep = sleep; self.record = record
     }
 
@@ -91,7 +93,8 @@ final class ChatSignedURLHTTPQA {
               env["OUTPICK_SIGNED_HTTP_QA"] == "1",
               let message = env["OUTPICK_SIGNED_HTTP_QA_MESSAGE"], !message.isEmpty else { return nil }
         let run = UUID().uuidString
-        return ChatSignedURLHTTPQA(messageID: message) { entry in
+        let room = env["OUTPICK_SIGNED_HTTP_QA_ROOM"] ?? "MFBgh49togDCjlnPt4CM"
+        return ChatSignedURLHTTPQA(messageID: message, roomID: room) { entry in
             let response = entry.response
             print("[SignedHTTPQA] run=\(run) event=\(entry.event) status=\(response?.status ?? 0) bytes=\(response?.bytes ?? 0) rangeStart=\(response?.rangeStart ?? -1) rangeEnd=\(response?.rangeEnd ?? -1) rangeTotal=\(response?.rangeTotal ?? -1) expiredError=\(response?.expiredError ?? false) errorKind=\(response?.errorKind.rawValue ?? "other") expiresAt=\(entry.expiresAt?.timeIntervalSince1970 ?? 0) passed=\(entry.passed) epoch=\(Date().timeIntervalSince1970)")
         }
@@ -99,7 +102,7 @@ final class ChatSignedURLHTTPQA {
 
     func observe(resource: ChatOriginalResource, ticket: ChatMediaURLTicket) {
         guard valid, let request = try? ChatMediaURLRequest(path: resource.path),
-              request.roomID == "MFBgh49togDCjlnPt4CM", request.messageID == messageID,
+              request.roomID == roomID, request.messageID == messageID,
               request.variant == "original" else { return }
         record(.init(event: "ticketObserved", expiresAt: ticket.urlExpiresAt, passed: true))
         guard !started else { return }

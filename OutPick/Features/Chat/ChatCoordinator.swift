@@ -39,6 +39,7 @@ protocol ChatRoomRouting: AnyObject {
     )
     func showVideoPlayer(from source: ChatViewController, messageID: String, path: String, resource: ChatVideoPlaybackResource?)
     func dismissPresentedMedia(from source: ChatViewController, deletedMessageIDs: Set<String>)
+    func reconcilePresentedMedia(from source: ChatViewController, message: ChatMessage)
     func handleRoomExit(from source: ChatViewController, roomID: String)
     func handleRoomClosure(from source: ChatViewController, event: RealtimeRoomClosureEvent)
 }
@@ -230,6 +231,7 @@ final class ChatCoordinator {
             viewModel: container.makeChatRoomViewModel(room: room)
         )
 
+        container.trackMediaSession(of: chatRoomVC)
         chatRoomVC.isRoomSaving = isRoomSaving
         chatRoomVC.router = self
         chatRoomVC.onRouteRemoved = { [weak self] source in
@@ -600,14 +602,14 @@ extension ChatCoordinator: ChatRoomRouting {
 
     func showVideoPlayer(from source: ChatViewController, messageID: String, path: String, resource: ChatVideoPlaybackResource?) {
         Task { @MainActor [weak self, weak source] in
-            guard let self, let source else { return }
+            guard let self, let source, source.canPlayRoomVideo else { return }
             let videoResolver = container.makeChatVideoPlaybackResolver()
             do {
                 let playbackAsset: ChatVideoPlaybackAsset?
                 if let resource, resource.mediaExpiresAt <= Date() { playbackAsset = nil }
                 else if let resource { playbackAsset = try await videoResolver.playbackAsset(for: resource, forceRefresh: false) }
                 else { playbackAsset = try await videoResolver.playbackAsset(forPath: path) }
-                guard source.viewIfLoaded?.window != nil, source.presentedViewController == nil,
+                guard source.canPlayRoomVideo, source.canOpenMedia, source.viewIfLoaded?.window != nil, source.presentedViewController == nil,
                       videoResolver.isSessionValid else {
                     await playbackAsset?.fileLease?.release()
                     return
@@ -621,7 +623,7 @@ extension ChatCoordinator: ChatRoomRouting {
                 self.trackPresentedMedia(playerViewController, messageID: messageID)
                 source.present(playerViewController, animated: true)
             } catch {
-                guard !(error is CancellationError), source.viewIfLoaded?.window != nil else { return }
+                guard !(error is CancellationError), source.canPlayRoomVideo, source.viewIfLoaded?.window != nil else { return }
                 if error as? ChatVideoPlaybackError == .expired,
                    source.presentedViewController == nil, videoResolver.isSessionValid {
                     let player = ChatVideoPlayerViewController(playbackAsset: nil,
@@ -637,6 +639,17 @@ extension ChatCoordinator: ChatRoomRouting {
                     viewController: source
                 )
             }
+        }
+    }
+
+    func reconcilePresentedMedia(from source: ChatViewController, message: ChatMessage) {
+        guard let presented = source.presentedViewController,
+              let context = presentedMediaContexts[ObjectIdentifier(presented)],
+              context.controller === presented, context.messageID == message.ID else { return }
+        if let viewer = presented as? SimpleImageViewerVC {
+            viewer.reconcileVisiblePages(message)
+        } else {
+            dismissPresentedMedia(from: source, deletedMessageIDs: [message.ID])
         }
     }
 

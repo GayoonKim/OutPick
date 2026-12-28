@@ -52,7 +52,7 @@ class AlertManager {
         }
     }
 
-    private static func topViewController(base: UIViewController? = {
+    static func topViewController(base: UIViewController? = {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         let keyWindow = scenes

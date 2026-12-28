@@ -18,6 +18,7 @@ final class PresenceManager {
     private var latestFCMToken: String?
     private var latestPushEnabled = false
     private var lastSyncedSignature: String?
+    private var roomHeartbeat: Task<Void, Never>?
 
     private init(repositories: FirebaseRepositoryProviding = FirebaseRepositoryProvider.shared) {
         self.userProfileRepository = repositories.userProfileRepository
@@ -34,12 +35,14 @@ final class PresenceManager {
     }
 
     func handleAppWillResignActive() async {
+        roomHeartbeat?.cancel()
         currentAppState = .background
         visibleRoomID = nil
         await refreshCurrentDeviceState()
     }
 
     func handleAppDidEnterBackground() async {
+        roomHeartbeat?.cancel()
         currentAppState = .background
         visibleRoomID = nil
         await refreshCurrentDeviceState()
@@ -48,11 +51,23 @@ final class PresenceManager {
     func enterRoom(_ roomID: String) async {
         guard !roomID.isEmpty else { return }
         visibleRoomID = roomID
+        roomHeartbeat?.cancel()
+        // 서버는 오래된 전면 상태를 만료시키므로 현재 방을 보는 동안만 갱신한다.
+        roomHeartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 60_000_000_000) }
+                catch { return }
+                guard let self, self.visibleRoomID == roomID, self.currentAppState == .foreground else { return }
+                self.lastSyncedSignature = nil
+                await self.refreshCurrentDeviceState()
+            }
+        }
         await refreshCurrentDeviceState()
     }
 
     func leaveCurrentRoom() async {
         guard visibleRoomID != nil else { return }
+        roomHeartbeat?.cancel()
         visibleRoomID = nil
         await refreshCurrentDeviceState()
     }
@@ -139,6 +154,8 @@ final class PresenceManager {
     }
 
     private func resetLocalState() {
+        roomHeartbeat?.cancel()
+        roomHeartbeat = nil
         visibleRoomID = nil
         currentAppState = .offline
         lastSyncedSignature = nil

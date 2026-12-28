@@ -67,6 +67,9 @@ struct ChatMediaUploadTurnQueueTests {
             try await queue.acquire(lane: .images, uploadID: "second")
         }
         await waitUntil(queue: queue, lane: .images, waitingCount: 1)
+        #expect(await queue.contains(lane: .images, uploadID: "first"))
+        #expect(await queue.contains(lane: .images, uploadID: "second"))
+        #expect(!(await queue.contains(lane: .images, uploadID: "unrelated")))
         let third = Task {
             try await queue.acquire(lane: .images, uploadID: "third")
         }
@@ -74,6 +77,7 @@ struct ChatMediaUploadTurnQueueTests {
 
         await queue.release(lane: .images, uploadID: "first")
         try await second.value
+        #expect(!(await queue.contains(lane: .images, uploadID: "first")))
         #expect(await queue.snapshot(lane: .images) == .init(
             activeUploadID: "second",
             waitingUploadIDs: ["third"]

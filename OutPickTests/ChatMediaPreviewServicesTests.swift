@@ -26,6 +26,25 @@ struct ChatMediaPreviewServicesTests {
         await saved.release()
     }
 
+    @Test func participationIsRequiredForCachedPlaybackAndSaving() async throws {
+        let item = resource(expiry: Date().addingTimeInterval(600))
+        let files = VideoOriginalFilesSpy()
+        files.hasCached = true
+        let joined = JoinedRoomsSessionStore()
+        let resolver = DefaultChatVideoPlaybackResolver(repository: PlaybackRepositorySpy(), originalFiles: files,
+                                                       isParticipant: { joined.contains($0) })
+        do { _ = try await resolver.playbackAsset(for: item); Issue.record("미참여 영상 재생") }
+        catch { #expect(error is CancellationError) }
+        joined.add(item.roomID)
+        let asset = try await resolver.playbackAsset(for: item)
+        joined.remove(item.roomID)
+        resolver.stopRoomVideos(roomID: item.roomID)
+        do { _ = try await resolver.acquireFileForSaving(asset); Issue.record("퇴장 후 저장") }
+        catch { #expect(error is CancellationError) }
+        #expect(files.acquiredResources.isEmpty)
+        await asset.fileLease?.release()
+    }
+
     @Test func cachedOriginalStartsWithNoURLRequest() async throws {
         let resource = resource(expiry: Date().addingTimeInterval(600))
         let repository = PlaybackRepositorySpy()
@@ -111,13 +130,16 @@ struct ChatMediaPreviewServicesTests {
         let expiry = Date(timeIntervalSince1970: 2_000_000_000)
         let resource = resource(expiry: expiry)
         let transport = PlaybackTransportSpy()
-        transport.response = ["url": "https://example.com/video?signature=fixture",
-                              "urlExpiresAt": expiry.addingTimeInterval(-10).timeIntervalSince1970 * 1000,
+        transport.response = ["url": "https://example.com/video?X-Goog-Date=20260101T000000Z&X-Goog-Expires=60",
+                              "generation": resource.generation,
+                              "urlExpiresAt": 1_767_225_660_000,
                               "mediaExpiresAt": expiry.timeIntervalSince1970 * 1000]
-        let repository = CloudFunctionsChatVideoPlaybackURLRepository(transport: transport)
+        let repository = SignedChatVideoPlaybackURLRepository(service: ChatMediaSignedDownloadService(
+            repository: CloudFunctionsChatMediaURLRepository(transport: transport)))
         _ = try await repository.issue(for: resource)
-        #expect(transport.name == "issueChatVideoPlaybackURL")
-        #expect(Set(transport.data.keys) == ["roomID", "messageID", "attachmentID"])
+        #expect(transport.name == "issueChatMediaURL")
+        #expect(Set(transport.data.keys) == ["roomID", "messageID", "attachmentID", "variant"])
+        #expect(transport.data["variant"] as? String == "original")
         transport.response["mediaExpiresAt"] = expiry.addingTimeInterval(1).timeIntervalSince1970 * 1000
         do { _ = try await repository.issue(for: resource); Issue.record("서버 기한 변경 허용") }
         catch { #expect(error as? ChatVideoPlaybackError == .invalidResponse) }

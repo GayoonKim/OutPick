@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import FirebaseAuth
 import FirebaseFirestore
 
 final class UserProfileRepository: UserProfileRepositoryProtocol {
@@ -54,6 +55,7 @@ final class UserProfileRepository: UserProfileRepositoryProtocol {
         let joinedRoomRef = db.collection("users").document(userDocumentID)
             .collection("joinedRooms").document(trimmedRoomID)
 
+        let writerVersion = try await LoginManager.shared.writingSessionVersion()
         do {
             let result = try await db.runTransaction { transaction, errorPointer -> Any? in
                 do {
@@ -70,12 +72,14 @@ final class UserProfileRepository: UserProfileRepositoryProtocol {
                     let didWrite = next > current || nextUnread > currentUnread
 
                     if didWrite {
-                        transaction.setData([
+                        var changes: [String: Any] = [
                             "roomID": trimmedRoomID,
                             "lastReadSeq": next,
                             "lastReadUnreadMessageSeq": nextUnread,
                             "updatedAt": FieldValue.serverTimestamp()
-                        ], forDocument: joinedRoomRef, merge: true)
+                        ]
+                        if let writerVersion { changes["writerSessionVersion"] = writerVersion }
+                        transaction.setData(changes, forDocument: joinedRoomRef, merge: true)
                     }
                     return [
                         "current": current,
@@ -189,6 +193,16 @@ final class UserProfileRepository: UserProfileRepositoryProtocol {
             "appState": state.appState.rawValue,
             "updatedAt": FieldValue.serverTimestamp()
         ]
+
+        if let user = Auth.auth().currentUser, user.uid == userDocumentID {
+            let token = try await user.getIDTokenResult()
+            guard Auth.auth().currentUser === user else { return }
+            if let operationID = token.claims["outpickDeviceSession"] as? String {
+                payload["outpickDeviceSession"] = operationID
+            } else {
+                payload["outpickDeviceSession"] = FieldValue.delete()
+            }
+        }
 
         if let token = state.fcmToken, !token.isEmpty {
             payload["fcmToken"] = token

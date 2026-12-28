@@ -8,7 +8,7 @@ enum OutPickEnvironment: String, Equatable, Sendable {
     var expectedKakaoFingerprint: String {
         switch self {
         case .development:
-            "d9f6d5115799a4f991b2006c2921d3868b73df08cbfdf34ad567189001c7b26b"
+            "b606c5e3111e808919a746abf27ae8934a936d67089794d24292006821701589"
         case .production:
             "a8defd938f01ac550a5ef88186028be93bb2ed271b67ec585dcf979076682dde"
         }

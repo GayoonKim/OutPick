@@ -52,7 +52,7 @@ final class ChatOriginalFileDisk {
         temporary.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
     }
 
-    func commit(_ url: URL, key: ChatOriginalFileKey, mediaExpiresAt: Date) throws -> URL {
+    func commit(_ url: URL, key: ChatOriginalFileKey, mediaExpiresAt: Date, videoRoomHash: String? = nil) throws -> URL {
         let target = cachedURL(key)
         try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let metadataURL = expiryURL(for: target)
@@ -60,7 +60,10 @@ final class ChatOriginalFileDisk {
         if manager.fileExists(atPath: metadataURL.path) { try manager.removeItem(at: metadataURL) }
         try manager.moveItem(at: url, to: target)
         do {
-            let metadata = ExpiryMetadata(expiresAtMillis: Int64((mediaExpiresAt.timeIntervalSince1970 * 1_000).rounded(.down)))
+            let metadata = ExpiryMetadata(
+                expiresAtMillis: Int64((mediaExpiresAt.timeIntervalSince1970 * 1_000).rounded(.down)),
+                videoRoomHash: videoRoomHash
+            )
             try JSONEncoder().encode(metadata).write(to: metadataURL, options: .atomic)
         } catch {
             try? manager.removeItem(at: target)
@@ -77,9 +80,11 @@ final class ChatOriginalFileDisk {
     }
     func size(_ url: URL) throws -> Int { try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 }
 
-    func inventory() -> [(ChatOriginalFileKey, URL, Int, Date, Date)] {
+    typealias StoredFile = (ChatOriginalFileKey, URL, Int, Date, Date, String?)
+
+    func inventory() -> [StoredFile] {
         guard let accounts = try? manager.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil) else { return [] }
-        return accounts.flatMap { account -> [(ChatOriginalFileKey, URL, Int, Date, Date)] in
+        return accounts.flatMap { account -> [StoredFile] in
             let files = (try? manager.contentsOfDirectory(at: account, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
             return files.compactMap { url in
                 let parts = url.lastPathComponent.split(separator: ".").map(String.init)
@@ -90,7 +95,7 @@ final class ChatOriginalFileDisk {
                       let size = values.fileSize, size > 0 else { return nil }
                 return (ChatOriginalFileKey(account: account.lastPathComponent, resource: parts[0], version: parts[1], ext: parts[2]),
                         url, size, values.contentModificationDate ?? .distantPast,
-                        Date(timeIntervalSince1970: Double(expiry.expiresAtMillis) / 1_000))
+                        Date(timeIntervalSince1970: Double(expiry.expiresAtMillis) / 1_000), expiry.videoRoomHash)
             }
         }
     }
@@ -98,7 +103,7 @@ final class ChatOriginalFileDisk {
     func removeExpiredFiles(at now: Date, excluding protectedKeys: Set<ChatOriginalFileKey>) -> Bool {
         let entries = inventory().filter { $0.4 <= now && !protectedKeys.contains($0.0) }
         var succeeded = true
-        for (_, url, _, _, _) in entries {
+        for (_, url, _, _, _, _) in entries {
             do {
                 if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
                 let metadata = expiryURL(for: url)
@@ -147,6 +152,11 @@ final class ChatOriginalFileDisk {
 
     private struct ExpiryMetadata: Codable {
         let expiresAtMillis: Int64
+        let videoRoomHash: String?
+    }
+
+    func removeIndex(for url: URL) {
+        try? manager.removeItem(at: expiryURL(for: url))
     }
 
     private func expiryURL(for fileURL: URL) -> URL {

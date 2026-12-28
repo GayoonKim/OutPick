@@ -11,16 +11,123 @@ import Foundation
 @MainActor
 final class ChatContainer {
     private let messageCacheSession = ChatMessageCacheSession()
+    private let chatControllers = NSHashTable<ChatViewController>.weakObjects()
+    private var networkPhase: ChatMediaReconnectState.Phase = .ready
+
+    func trackMediaSession(of controller: ChatViewController) {
+        chatControllers.add(controller)
+        controller.mediaFeedbackPresenter = { [weak self, weak controller] in
+            guard let self, let controller else { return nil }
+            return self.chatControllers.allObjects.first {
+                $0.room?.id == controller.room?.id && $0.viewIfLoaded?.window != nil && !$0.mediaSessionInvalidated
+            }
+        }
+        // 같은 방을 다시 열어도 먼저 시작한 작업의 소유자는 기존 화면이다.
+        controller.otherMediaOwner = { [weak self, weak controller] messageID in
+            guard let self, let controller else { return nil }
+            return self.chatControllers.allObjects.first {
+                $0 !== controller && $0.room?.id == controller.room?.id && !$0.mediaSessionInvalidated
+                    && $0.pendingMediaUploadStore.uploadState(for: messageID)?.presentationState == .inProgress
+            }
+        }
+        controller.onMediaStateChanged = { [weak self, weak controller] messageID, removed in
+            guard let self, let controller else { return }
+            for other in self.chatControllers.allObjects where other !== controller && other.room?.id == controller.room?.id {
+                guard other.viewIfLoaded?.window != nil, !other.mediaSessionInvalidated,
+                      other.stagedMessageForOutbox(messageID: messageID)?.seq == 0 else { continue }
+                if removed {
+                    other.removeMessageFromWindow(messageID: messageID)
+                } else {
+                    other.reconfigureMessageItem(messageID: messageID)
+                }
+            }
+        }
+        controller.onMediaPublished = { [weak self, weak controller] message in
+            guard let self, let controller, !controller.mediaSessionInvalidated else { return }
+            for other in self.chatControllers.allObjects where other !== controller && other.room?.id == message.roomID {
+                // 취소 시 임시 메시지를 먼저 지웠더라도 서버에서 게시가 확인되면 수신 경로로 복원한다.
+                guard other.viewIfLoaded?.window != nil, !other.mediaSessionInvalidated, !other.mediaSessionStopped,
+                      (other.stagedMessageForOutbox(messageID: message.ID)?.seq ?? 0) == 0 else { continue }
+                await other.handleIncomingMessage(message)
+            }
+        }
+        switch networkPhase {
+        case .offline: controller.pauseForNetworkLoss()
+        case .checking: controller.beginMediaReconnection()
+        case .unavailable:
+            controller.beginMediaReconnection()
+            controller.mediaReconnectionFailed()
+        case .ended: controller.invalidateMediaSession()
+        case .ready:
+            if DeviceSessionClient.isEnabled { controller.mediaReconnect.requireConfirmationForCachedMedia() }
+        }
+    }
+
+    func pauseForNetworkLoss() {
+        networkPhase = .offline
+        for controller in chatControllers.allObjects { controller.pauseForNetworkLoss() }
+    }
+
+    func beginMediaReconnection() {
+        networkPhase = .checking
+        for controller in chatControllers.allObjects { controller.beginMediaReconnection() }
+    }
+
+    func mediaReconnectionFailed() {
+        networkPhase = .unavailable
+        for controller in chatControllers.allObjects { controller.mediaReconnectionFailed() }
+    }
+
+    func resumeMediaAfterSessionCheck() {
+        networkPhase = .ready
+        for controller in chatControllers.allObjects {
+            controller.resumeMediaAfterSessionCheck()
+        }
+    }
+
+    func pauseMediaForSessionCheck() {
+        networkPhase = .checking
+        for controller in chatControllers.allObjects {
+            controller.pauseMediaForSessionCheck()
+        }
+    }
 
     func invalidateMessageCacheSession() {
+        networkPhase = .ended
+        for controller in chatControllers.allObjects {
+            controller.invalidateMediaSession()
+        }
+        chatControllers.removeAllObjects()
         chatRoomSearchSessionUseCase.stop()
+        recentSearchSession?.invalidate()
         messageCacheSession.invalidate()
         originalFiles.invalidateSession()
         chatVideoPlaybackResolver.invalidateSession()
         signedDownloads.invalidateSession()
     }
+
+    func handleConfirmedRoomExit(roomID: String) -> Task<Bool, Never>? {
+        guard networkPhase != .ended else { return nil }
+        signedDownloads.stopRoomVideos(roomID: roomID)
+        chatVideoPlaybackResolver.stopRoomVideos(roomID: roomID)
+        var interrupted: [Task<Void, Never>] = []
+        for controller in chatControllers.allObjects where controller.room?.id == roomID {
+            controller.stopRoomVideos()
+            interrupted.append(contentsOf: controller.cancelRoomUploads())
+        }
+        let localData = persistence.roomLocalDataStore
+        let outbox = chatOutgoingOutboxUseCase
+        return Task { [originalFiles] in
+            let paths = (try? await localData.videoOriginalPaths(roomID: roomID)) ?? []
+            await originalFiles.removeVideoOriginals(roomID: roomID, legacyPaths: paths)
+            // 앱을 다시 열었을 때 가입 목록에 방이 없어도 저장된 전송 기록은 남아 있을 수 있다.
+            for task in interrupted { await task.value }
+            return await outbox.cancelPendingMessages(roomID: roomID)
+        }
+    }
     private let originalFiles: ChatOriginalFileService
     private let signedDownloads: ChatMediaSignedDownloadService
+    private let mediaCleaner: DefaultChatDeletionMediaCleaner
     let originalFileAccountID: String
     let persistence: ChatPersistenceProvider
     let chatRoomSearchSessionUseCase: any ChatRoomSearchSessionUseCaseProtocol
@@ -43,6 +150,7 @@ final class ChatContainer {
     private let joinedRoomsUseCase: JoinedRoomsUseCaseProtocol
     private let chatVisibleUnreadUseCase: any ChatVisibleUnreadUseCaseProtocol
     private let roomSearchUseCase: RoomSearchUseCaseProtocol
+    private let recentSearchSession: RoomRecentSearchStore.Session?
     private let chatRoomMessageUseCase: ChatRoomMessageUseCaseProtocol
     private let chatMessageSendingRepository: ChatMessageSendingRepositoryProtocol
     private let chatMediaMessageSendingRepository: ChatMediaMessageSendingRepositoryProtocol
@@ -62,7 +170,7 @@ final class ChatContainer {
     private let attachmentImageLoader: ChatAttachmentImageLoading
     private let chatVideoThumbnailGenerator: ChatVideoThumbnailGenerating
     private let storageDownloadURLCache: ChatStorageURLResolving
-    private let chatVideoPlaybackResolver: ChatVideoPlaybackResolving
+    private let chatVideoPlaybackResolver: DefaultChatVideoPlaybackResolver
     private let photoLibrarySaver: PhotoLibrarySaving
     private let mediaProcessor: MediaProcessingServiceProtocol
     private let loadShareableJoinedRoomsUseCase: LoadShareableJoinedRoomsUseCaseProtocol
@@ -78,6 +186,8 @@ final class ChatContainer {
         joinedRoomsStore: JoinedRoomsSessionStoring,
         joinedRoomsRuntime: JoinedRoomsSessionRuntimeHandling,
         currentUserProvider: CurrentUserProviding,
+        recentSearchStore: RoomRecentSearchStore,
+        networkStatusProvider: NetworkStatusProviding = NWPathNetworkStatusProvider(),
         realtimeSocketService: RealtimeSocketService,
         avatarImageManager: AvatarImageManaging,
         featureGate: any AppFeatureGateChecking,
@@ -92,11 +202,10 @@ final class ChatContainer {
         let selectionRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ChatMediaSelections", isDirectory: true)
         let mediaLimits = ChatMediaPipelineLimits.forCurrentProcess()
-        self.mediaSelectionUseCase = ChatMediaSelectionUseCase(repository: ChatMediaSelectionRepository(
-            persistence: persistence.outboxStore, root: selectionRoot
-        ), limits: mediaLimits)
+        let selections = ChatMediaSelectionRepository(persistence: persistence.outboxStore, root: selectionRoot)
+        self.mediaSelectionUseCase = ChatMediaSelectionUseCase(repository: selections, limits: mediaLimits)
         self.firebaseRepositories = repositories
-        let signedDownloads = ChatMediaSignedDownloadService()
+        let signedDownloads = ChatMediaSignedDownloadService(canPlayVideo: { joinedRoomsStore.canPlayVideo(in: $0) })
 #if DEBUG
         signedDownloads.httpQA = ChatSignedURLHTTPQA.enabledForCurrentProcess()
         signedDownloads.boundaryQA = ChatMediaBoundaryQA.enabledForCurrentProcess()
@@ -109,6 +218,7 @@ final class ChatContainer {
         )
         self.attachmentImageLoader = attachmentImageLoader
         self.originalFileAccountID = currentUserProvider.canonicalUserID
+        self.recentSearchSession = recentSearchStore.beginSession(accountID: originalFileAccountID)
         let originalFiles = ChatOriginalFileService(
             accountID: currentUserProvider.canonicalUserID,
             store: .shared,
@@ -116,21 +226,26 @@ final class ChatContainer {
         )
         self.originalFiles = originalFiles
         let playbackResolver = DefaultChatVideoPlaybackResolver(
-            repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads), originalFiles: originalFiles)
+            repository: SignedChatVideoPlaybackURLRepository(service: signedDownloads),
+            originalFiles: originalFiles, readClient: signedDownloads,
+            isParticipant: { joinedRoomsStore.canPlayVideo(in: $0) })
         self.chatVideoPlaybackResolver = playbackResolver
         self.storageDownloadURLCache = playbackResolver
         let searchDeletionFence = ChatSearchDeletionFence()
+        let mediaCleaner = DefaultChatDeletionMediaCleaner(
+            imageLoader: attachmentImageLoader,
+            videoDiskCache: OPVideoDiskCache.shared,
+            storageURLResolver: playbackResolver,
+            originalFiles: originalFiles,
+            signedDownloads: signedDownloads
+        )
+        self.mediaCleaner = mediaCleaner
         let deletionSyncUseCase = ChatDeletionSyncUseCase(
             repository: FirebaseChatDeletionSyncRepository(
                 messageRepository: repositories.messageRepository
             ),
             persistence: persistence.deletionSyncStore,
-            mediaCleaner: DefaultChatDeletionMediaCleaner(
-                imageLoader: attachmentImageLoader,
-                videoDiskCache: OPVideoDiskCache.shared,
-                storageURLResolver: playbackResolver,
-                originalFiles: originalFiles
-            ),
+            mediaCleaner: mediaCleaner,
             searchFence: searchDeletionFence
         )
         self.chatDeletionSyncUseCase = deletionSyncUseCase
@@ -151,7 +266,8 @@ final class ChatContainer {
             searchVisibility: userBlockVisibilityStore as? any UserBlockVisibilityObserving,
             searchDeletionFence: searchDeletionFence,
             cacheSession: messageCacheSession,
-            currentAccountID: { currentUserProvider.canonicalUserID }
+            currentAccountID: { currentUserProvider.canonicalUserID },
+            networkStatusProvider: networkStatusProvider
         )
         self.managers = managers
         self.avatarImageManager = avatarImageManager
@@ -229,7 +345,8 @@ final class ChatContainer {
             messagePersistence: persistence.messageStore,
             imageStorageRepository: repositories.imageStorageRepository,
             videoStorageRepository: repositories.videoStorageRepository,
-            mediaSendingRepository: SocketChatMediaMessageSendingRepository(socketManager: realtimeSocketService)
+            mediaSendingRepository: SocketChatMediaMessageSendingRepository(socketManager: realtimeSocketService),
+            mediaSelections: selections
         )
         self.chatOutgoingOutboxUseCase = chatOutgoingOutboxUseCase
         managers.messageManager.configureConfirmedMessageSaving(
@@ -274,7 +391,8 @@ final class ChatContainer {
             joinedRoomsStore: joinedRoomsStore,
             joinedRoomsRuntime: joinedRoomsRuntime,
             announcementRepository: announcementRepository,
-            realtimeService: realtimeSocketService
+            realtimeService: realtimeSocketService,
+            cacheSession: messageCacheSession
         )
         self.chatMediaMessageSendingRepository = SocketChatMediaMessageSendingRepository(
             socketManager: realtimeSocketService
@@ -330,7 +448,7 @@ final class ChatContainer {
     }
 
     func makeRoomSearchViewModel() -> RoomSearchViewModel {
-        RoomSearchViewModel(useCase: roomSearchUseCase)
+        RoomSearchViewModel(useCase: roomSearchUseCase, recentSearchSession: recentSearchSession)
     }
 
     func makeChatRoomViewModel(room: ChatRoom) -> ChatRoomViewModel {
@@ -367,7 +485,9 @@ final class ChatContainer {
             deletionSyncUseCase: chatDeletionSyncUseCase,
             roomRoleSession: roleSession,
             roomRoleUseCase: observeRoomRoleUseCase,
-            networkStatusProvider: managers.networkStatusProvider
+            networkStatusProvider: managers.networkStatusProvider,
+            mediaRepository: firebaseRepositories.messageRepository,
+            mediaCleaner: mediaCleaner
         )
     }
 

@@ -45,6 +45,9 @@ class MediaGalleryViewController: UICollectionViewController {
     private let originalFiles: (any ChatOriginalFileLoading)?
     private var items: [GalleryItem]
     private var expiryTimer: Timer?
+    private var roomMediaAccess = true
+    private var deferredID: String?
+    private var presentedID: String?
 
     init(
         items: [GalleryItem],
@@ -175,12 +178,12 @@ class MediaGalleryViewController: UICollectionViewController {
         }
         let sortedDays = byDay.keys.sorted(by: { $0 > $1 })
 
-        dataSource = DS(collectionView: collectionView) { (cv, indexPath, item) -> UICollectionViewCell? in
+        dataSource = DS(collectionView: collectionView) { [weak self] (cv, indexPath, item) -> UICollectionViewCell? in
             switch item {
             case let .thumb(g):
                 guard !g.isExpired else { return nil }
                 let cell = cv.dequeueReusableCell(withReuseIdentifier: GalleryThumbCell.reuseID, for: indexPath) as! GalleryThumbCell
-                cell.configure(image: g.image, isVideo: g.isVideo)
+                cell.configure(image: g.image, isVideo: self?.canPlayVideo(g) == true)
                 return cell
             }
         }
@@ -222,6 +225,43 @@ class MediaGalleryViewController: UICollectionViewController {
 
             return true
         }
+    }
+
+    func stopRoomVideos() {
+        if let deferredID, items.contains(where: { $0.id == deferredID && $0.isVideo }) {
+            self.deferredID = nil
+        }
+        (presentedViewController as? VideoPlayerOverlayVC)?.stopForRoomExit()
+        if isViewLoaded { collectionView.reloadData() }
+    }
+
+    private func canPlayVideo(_ item: GalleryItem) -> Bool {
+        guard item.isVideo, let resource = item.playbackResource else { return false }
+        return videoResolver.canPlayVideo(in: resource.roomID)
+    }
+
+    func setRoomMediaAccess(_ allowed: Bool) {
+        roomMediaAccess = allowed
+        (presentedViewController as? ChatRoomMediaAccessControlling)?.setRoomMediaAccess(allowed)
+        guard allowed, let id = deferredID else { return }
+        deferredID = nil
+        guard viewIfLoaded?.window != nil, presentedViewController == nil,
+              let item = items.first(where: { $0.id == id }) else { return }
+        open(item)
+    }
+
+    func removeItems(_ ids: Set<String>) {
+        items.removeAll { ids.contains($0.id) }
+        if let id = presentedID, ids.contains(id) {
+            presentedViewController?.dismiss(animated: true)
+            presentedID = nil
+        }
+        configureDataSource()
+    }
+
+    func replaceItems(_ updated: [GalleryItem]) {
+        items = Self.uniqueItems(updated.filter { !$0.isExpired })
+        configureDataSource()
     }
 
     private func removeExpiredItems() {
@@ -332,31 +372,51 @@ extension MediaGalleryViewController {
     override func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
         guard case let .thumb(g) = item else { return }
+        if g.isVideo, let resource = g.playbackResource, !videoResolver.canPlayVideo(in: resource.roomID) {
+            AlertManager.showAlertNoHandler(title: "영상 재생", message: "현재 이 채팅방의 영상을 재생할 수 없어요.",
+                                            viewController: self)
+            return
+        }
+        guard roomMediaAccess else { deferredID = g.id; return }
+        open(g)
+    }
+
+    private func open(_ g: GalleryItem) {
+        guard roomMediaAccess, items.contains(g) else { return }
         guard !g.isExpired else { removeExpiredItems(); return }
 
         Task { [weak self] in
             guard let self = self else { return }
+            guard self.roomMediaAccess, self.items.contains(g) else { return }
             if g.isVideo {
                 if let resource = g.playbackResource {
+                    guard self.videoResolver.canPlayVideo(in: resource.roomID) else { return }
                     do {
                         let playbackAsset = try await self.videoResolver.playbackAsset(for: resource, forceRefresh: false)
-                        guard !g.isExpired, self.videoResolver.isSessionValid, self.viewIfLoaded?.window != nil,
+                        guard self.roomMediaAccess, self.items.contains(g), !g.isExpired,
+                              self.videoResolver.canPlayVideo(in: resource.roomID), self.viewIfLoaded?.window != nil,
                               self.presentedViewController == nil else {
                             await playbackAsset.fileLease?.release()
                             self.removeExpiredItems()
                             return
                         }
                         await MainActor.run {
-                            guard !g.isExpired else { self.removeExpiredItems(); return }
+                            guard !g.isExpired, self.videoResolver.canPlayVideo(in: resource.roomID) else {
+                                Task { await playbackAsset.fileLease?.release() }
+                                self.removeExpiredItems()
+                                return
+                            }
                             let pvc = VideoPlayerOverlayVC(
                                 playbackAsset: playbackAsset,
                                 videoResolver: self.videoResolver,
                                 photoLibrarySaver: self.photoLibrarySaver
                             )
                             pvc.modalPresentationStyle = .fullScreen
+                            self.presentedID = g.id
                             self.present(pvc, animated: true)
                         }
                     } catch {
+                        guard !(error is CancellationError), self.videoResolver.canPlayVideo(in: resource.roomID) else { return }
                         await MainActor.run {
                             let alert = UIAlertController(title: "재생할 수 없음",
                                                           message: (error as? ChatVideoPlaybackError)?.errorDescription ?? "동영상을 불러오지 못했습니다.",
@@ -405,6 +465,7 @@ extension MediaGalleryViewController {
                 )
                 viewer.modalPresentationCapturesStatusBarAppearance = true
                 viewer.modalPresentationStyle = .fullScreen
+                self.presentedID = g.id
                 self.present(viewer, animated: true)
             }
         }

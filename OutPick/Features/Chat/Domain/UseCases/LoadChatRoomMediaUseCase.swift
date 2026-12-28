@@ -305,7 +305,7 @@ final class LoadChatRoomMediaUseCase: LoadChatRoomMediaUseCaseProtocol {
             var knownContentKeys = Set(deliveredItems.flatMap(\.dedupeKeys))
             knownContentKeys.formUnion(pendingLocalItems.flatMap(\.dedupeKeys))
             let items = entries
-                .map(makeMediaItem(from:))
+                .map(ChatRoomSettingMediaItem.fromIndex)
                 .filter { isAvailable($0.mediaExpiresAt) }
                 .filter { shouldInclude($0, knownIDs: &knownIDs, knownContentKeys: &knownContentKeys) }
             registerDelivered(items)
@@ -355,26 +355,6 @@ final class LoadChatRoomMediaUseCase: LoadChatRoomMediaUseCaseProtocol {
 
     private func makeResult(items: [ChatRoomSettingMediaItem]) -> ChatRoomMediaLoadResult {
         ChatRoomMediaLoadResult(items: items, hasMore: hasMoreAvailable)
-    }
-
-    private func makeMediaItem(from entry: ChatRoomMediaIndexEntry) -> ChatRoomSettingMediaItem {
-        ChatRoomSettingMediaItem(
-            messageID: entry.messageID,
-            senderUID: entry.senderUID,
-            idx: entry.idx,
-            hash: entry.hash,
-            thumbKey: entry.thumbKey,
-            originalKey: entry.originalKey,
-            thumbURL: entry.thumbResourcePath,
-            originalURL: entry.originalResourcePath,
-            generationThumb: entry.generationThumb,
-            generationOriginal: entry.generationOriginal,
-            localThumb: nil,
-            sentAt: entry.sentAt,
-            mediaExpiresAt: entry.mediaExpiresAt,
-            isVideo: entry.type == .video,
-            attachmentID: entry.attachmentID
-        )
     }
 
     private func isAvailable(_ expiry: Date?) -> Bool {

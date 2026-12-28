@@ -115,6 +115,32 @@ class ChatRoomSettingViewController: UICollectionViewController, UIGestureRecogn
 
     private var roomInfo: ChatRoom { viewModel.roomInfo }
     private var mediaItems: [ChatRoomSettingMediaItem] { viewModel.mediaItems }
+    weak var chatController: ChatViewController? {
+        didSet {
+            viewModel.confirmMedia = { [weak self] items in
+                guard let self, let owner = self.chatController, owner.mediaReconnect.phase == .ready else {
+                    throw ChatVideoPlaybackError.temporarilyUnavailable
+                }
+                let generation = owner.mediaReconnect.generation
+                var confirmed: [ChatRoomSettingMediaItem] = []
+                try await owner.chatRoomViewModel.refreshGalleryMedia(items) { previous, current in
+                    guard owner.mediaReconnect.generation == generation, owner.mediaReconnect.phase == .ready else {
+                        throw CancellationError()
+                    }
+                    self.updateGalleryItems(previous: previous, current: current)
+                    confirmed.append(contentsOf: current)
+                }
+                guard owner.mediaReconnect.generation == generation, owner.mediaReconnect.phase == .ready else {
+                    throw CancellationError()
+                }
+                let byID = Dictionary(confirmed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                return items.compactMap { byID[$0.id] }
+            }
+        }
+    }
+    private weak var gallery: MediaGalleryViewController?
+    var galleryMedia: [ChatRoomSettingMediaItem] { viewModel.knownGalleryItems }
+    private var canOpenMedia: Bool { chatController?.canOpenMedia == true }
     private var participants: [ChatRoomParticipant] { viewModel.participants }
     
     var onEvent: (ChatRoomSettingEvent) -> Void = { _ in }
@@ -398,7 +424,7 @@ class ChatRoomSettingViewController: UICollectionViewController, UIGestureRecogn
             case .mediaItem:
                 let cell = collectionView.dequeueReusableCell(withReuseIdentifier: ChatRoomMediaCollectionViewCell.reuseIdentifier, for: indexPath) as! ChatRoomMediaCollectionViewCell
                 cell.configureCell(for: self.mediaItems) { [weak self] item in
-                    guard let self else { return nil }
+                    guard let self, self.canOpenMedia else { return nil }
                     return await self.viewModel.thumbnailImage(for: item)
                 }
                 cell.onOpenGallery = { [weak self] in
@@ -438,12 +464,41 @@ class ChatRoomSettingViewController: UICollectionViewController, UIGestureRecogn
         self.present(vc, animated: true)
     }
 
+    func updateMediaAccess() {
+        guard canOpenMedia, viewIfLoaded != nil else {
+            gallery?.setRoomMediaAccess(false)
+            return
+        }
+        updateMediaSection()
+        let generation = chatController?.mediaReconnect.generation
+        Task { [weak self] in
+            guard let self else { return }
+            if self.chatController?.mediaReconnect.phase == .ready {
+                if self.mediaItems.isEmpty {
+                    await self.viewModel.loadInitialMedia()
+                } else {
+                    let unconfirmed = self.galleryMedia.filter { !self.mediaItems.contains($0) }
+                    if !unconfirmed.isEmpty { _ = try? await self.viewModel.confirmMedia?(unconfirmed) }
+                }
+            }
+            guard let gallery = self.gallery, self.canOpenMedia, generation == self.chatController?.mediaReconnect.generation else { return }
+            let items = await self.buildGalleryItems()
+            guard self.canOpenMedia, generation == self.chatController?.mediaReconnect.generation else { return }
+            gallery.replaceItems(items)
+            gallery.setRoomMediaAccess(true)
+        }
+    }
+
+    func updateGalleryItems(previous: [ChatRoomSettingMediaItem], current: [ChatRoomSettingMediaItem]) {
+        let changed = viewModel.updateGalleryItems(previous: previous, current: current)
+        if !changed.isEmpty { gallery?.removeItems(changed) }
+    }
+
     private func openGallery() {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, canOpenMedia else { return }
             let items = await self.buildGalleryItems()
-            guard !items.isEmpty else { return }
-            print(#function, "items: \(items)")
+            guard canOpenMedia, !items.isEmpty, items.allSatisfy({ item in mediaItems.contains(where: { $0.id == item.id }) }) else { return }
             let vc = MediaGalleryViewController(
                 items: items,
                 photoLibrarySaver: self.photoLibrarySaver,
@@ -458,6 +513,7 @@ class ChatRoomSettingViewController: UICollectionViewController, UIGestureRecogn
                 try? await attachmentImageLoader.loadImage(for: resource, maxBytes: maxBytes)
             }
             vc.modalPresentationStyle = .fullScreen
+            self.gallery = vc
             self.pushOrPresent(vc)
         }
     }
@@ -587,7 +643,7 @@ class ChatRoomSettingViewController: UICollectionViewController, UIGestureRecogn
             if let indexPath = self.dataSource.indexPath(for: .mediaItem),
                let cell = self.collectionView.cellForItem(at: indexPath) as? ChatRoomMediaCollectionViewCell {
                 cell.configureCell(for: self.mediaItems) { [weak self] item in
-                    guard let self else { return nil }
+                    guard let self, self.canOpenMedia else { return nil }
                     return await self.viewModel.thumbnailImage(for: item)
                 }
             }
